@@ -185,6 +185,7 @@ pub fn execute(
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OPENCODE_API_KEY",
+        "REVIEW_ESCALATION_MODELS",
     ] {
         if env::var_os(name).is_some() {
             command.args(["--env", name]);
