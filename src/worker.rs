@@ -42,7 +42,7 @@ fn run_skill(checkout: &Path, job: &Job, model: &str, skill: &str, objective: &s
         .current_dir(checkout))
 }
 
-pub fn execute(model: &str) -> Result<()> {
+pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
     let work = Path::new("/job");
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
@@ -75,7 +75,7 @@ pub fn execute(model: &str) -> Result<()> {
         run_skill(
             &checkout,
             &job,
-            model,
+            design_model,
             "init-feature",
             "Prepare or resume the design using the read-only Linear integration.",
         )?;
@@ -96,7 +96,7 @@ pub fn execute(model: &str) -> Result<()> {
         run_skill(
             &checkout,
             &job,
-            model,
+            implementation_model,
             "feature-delivery",
             "Implement the prepared Scaffold feature and run final feature checks.",
         )?;

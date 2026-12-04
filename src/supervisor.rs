@@ -90,12 +90,14 @@ pub fn execute(
     repository: &str,
     base: &str,
     ticket: &str,
-    model: &str,
+    design_model: &str,
+    implementation_model: &str,
+    review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
     validate_inputs(repository, ticket)?;
     ensure!(!base.starts_with('-'), "Invalid base branch");
-    ensure!(!model.trim().is_empty(), "Provide a Pi model");
+    ensure!(!design_model.trim().is_empty(), "Provide a Pi model");
     run(Command::new("git").args(["check-ref-format", &format!("refs/heads/{base}")]))?;
     ensure!(
         env::var("LINEAR_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
@@ -188,13 +190,24 @@ pub fn execute(
             command.args(["--env", name]);
         }
     }
+    if let Some(model) = review_model {
+        // Task reviews in the pinned delivery pipeline select their starting model via routes.
+        let routes = serde_json::json!([{ "model": model, "minRequirementsBytes": 1 }]);
+        command.args([
+            "--env",
+            &format!("REVIEW_MODEL={model}"),
+            "--env",
+            &format!("REVIEW_MODEL_ROUTES={routes}"),
+        ]);
+    }
     lock.worker_may_be_running = true;
     run(command.args([
         "--mount",
         &format!("type=bind,src={},dst=/job", work.display()),
         &image,
         "worker",
-        model,
+        design_model,
+        implementation_model,
     ]))?;
     lock.worker_may_be_running = false;
     let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
