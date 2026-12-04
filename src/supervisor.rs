@@ -7,20 +7,53 @@ use std::{
     process::Command,
 };
 
-struct JobLock(PathBuf);
+struct JobLock {
+    directory: PathBuf,
+    worker_may_be_running: bool,
+}
 
 impl Drop for JobLock {
     fn drop(&mut self) {
-        let cid = self.0.join("cid");
-        if let Ok(id) = fs::read_to_string(&cid) {
-            let id = id.trim();
-            if id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
-                let _ = Command::new("docker").args(["rm", "-f", id]).output();
-            }
+        let cid = self.directory.join("cid");
+        if self.worker_may_be_running && !worker_removed(&cid) {
+            eprintln!(
+                "Could not confirm worker stopped. Retaining {}",
+                self.directory.display()
+            );
+            return;
         }
         let _ = fs::remove_file(cid);
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir(&self.directory);
     }
+}
+
+fn worker_removed(cid: &Path) -> bool {
+    let Ok(id) = fs::read_to_string(cid) else {
+        return false;
+    };
+    let id = id.trim();
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    if Command::new("docker")
+        .args(["rm", "-f", id])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return true;
+    }
+    // An attached --rm container can already be gone when cleanup runs.
+    Command::new("docker")
+        .args([
+            "ps",
+            "--all",
+            "--quiet",
+            "--no-trunc",
+            "--filter",
+            &format!("id={id}"),
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
 fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
@@ -32,7 +65,7 @@ fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
             && owner
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            && repo.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !matches!(repo, "" | "." | "..")
             && repo
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
@@ -91,7 +124,10 @@ pub fn execute(
     let work = parent.join(ticket);
     let lock_path = parent.join(format!("{ticket}.lock"));
     fs::create_dir(&lock_path).with_context(|| format!("Acquiring {}", lock_path.display()))?;
-    let _lock = JobLock(lock_path.clone());
+    let mut lock = JobLock {
+        directory: lock_path.clone(),
+        worker_may_be_running: false,
+    };
     fs::create_dir_all(&work)?;
     ensure!(
         !work.symlink_metadata()?.is_symlink(),
@@ -152,6 +188,7 @@ pub fn execute(
             command.args(["--env", name]);
         }
     }
+    lock.worker_may_be_running = true;
     run(command.args([
         "--mount",
         &format!("type=bind,src={},dst=/job", work.display()),
@@ -159,6 +196,7 @@ pub fn execute(
         "worker",
         model,
     ]))?;
+    lock.worker_may_be_running = false;
     let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
     ensure!(
         checked.ticket == ticket
