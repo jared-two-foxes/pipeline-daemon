@@ -25,8 +25,9 @@ ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     RUSTUP_HOME=/usr/local/rustup \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
-COPY verification.mjs ./
-RUN npm ci --include=peer \
+COPY verification.mjs review-escalation.patch ./
+RUN git apply review-escalation.patch \
+ && npm ci --include=peer \
  && npm install --no-save --package-lock=false @sinclair/typebox@0.34 \
  && node mcp/start.mjs --check \
  && pi install /opt/delivery \

@@ -13,6 +13,27 @@ cargo run --locked -- run OWNER/REPO main SA-123 PROVIDER/MODEL
 
 Export a read-only `LINEAR_API_KEY` and the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
 
+### Choose the models
+
+```sh
+export IMPLEMENTATION_MODEL='PI-PROVIDER/IMPLEMENTATION-MODEL'
+export REVIEW_MODEL='REVIEW-PROVIDER/REVIEW-MODEL'
+cargo run --locked -- run OWNER/REPO main SA-123
+```
+
+`IMPLEMENTATION_MODEL` selects the Pi model for `feature-delivery`. The optional positional Pi model selects the design model and is also the implementation fallback when the environment variable is unset. When only the environment variable is supplied, both phases use it.
+
+`REVIEW_MODEL` sets the default for independent reviews. For new task reviews, the worker routes nonempty review requirements to this model. Delivery-pipeline can still use an explicit tool-level selection or a retained model on a continuation. When the environment variable is unset, the existing review defaults and routing apply. Set the keys for both providers before running.
+
+To retry incomplete task reviews with stronger models, set `REVIEW_ESCALATION_MODELS` to a comma-separated list of up to five fallback models, in order:
+
+```sh
+export REVIEW_MODEL=opencode/gpt-6-luna
+export REVIEW_ESCALATION_MODELS=opencode/gpt-6.2-sol,opencode/gpt-6.2-astra
+```
+
+The chain is used when delivery-pipeline starts a continuation after an eligible incomplete review, such as a review that exhausted its budget. Completed verdicts and infrastructure failures do not trigger escalation. An explicit tool chain or the chain saved in the task receipt takes precedence. Rebuild the worker image after updating. The bundled image applies a small compatibility patch to expose this setting to task reviews in the pinned delivery-pipeline revision.
+
 Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For target-specific dependencies, use a derived image and set `TICKET_WORKER_IMAGE`.
 
 ## Inspect and retry

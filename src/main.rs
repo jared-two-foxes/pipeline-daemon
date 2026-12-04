@@ -65,17 +65,50 @@ fn sha(value: &str) -> bool {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode, model] if mode == "worker" => worker::execute(model),
-        [mode, repository, base, ticket, model, rest @ ..] if mode == "run" => {
-            let publish = match rest {
-                [] => false,
-                [flag] if flag == "--publish" => true,
-                _ => bail!("Expected optional --publish"),
+        [mode, design, implementation] if mode == "worker" => {
+            worker::execute(design, implementation)
+        }
+        [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
+            let (model, publish) = match rest {
+                [] => (None, false),
+                [flag] if flag == "--publish" => (None, true),
+                [model] if !model.starts_with('-') => (Some(model.as_str()), false),
+                [model, flag] if !model.starts_with('-') && flag == "--publish" => {
+                    (Some(model.as_str()), true)
+                }
+                _ => bail!("Expected optional PI-MODEL followed by optional --publish"),
             };
-            supervisor::execute(repository, base, ticket, model, publish)
+            let implementation = model_env("IMPLEMENTATION_MODEL")?
+                .or_else(|| model.map(str::to_owned))
+                .context("Set IMPLEMENTATION_MODEL or supply a positional Pi model")?;
+            let review = model_env("REVIEW_MODEL")?;
+            supervisor::execute(
+                repository,
+                base,
+                ticket,
+                model.unwrap_or(&implementation),
+                &implementation,
+                review.as_deref(),
+                publish,
+            )
         }
-        _ => {
-            bail!("Usage: linear-ticket-worker run OWNER/REPO BASE LINEAR-ID PI-MODEL [--publish]")
+        _ => bail!(
+            "Usage: linear-ticket-worker run OWNER/REPO BASE LINEAR-ID [PI-MODEL] [--publish]"
+        ),
+    }
+}
+
+fn model_env(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => {
+            let value = value.trim();
+            anyhow::ensure!(
+                !value.is_empty() && value.len() <= 512,
+                "{name} must contain a model name of at most 512 bytes"
+            );
+            Ok(Some(value.to_owned()))
         }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Reading {name}")),
     }
 }
