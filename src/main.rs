@@ -1,3 +1,4 @@
+mod api;
 mod daemon;
 mod supervisor;
 mod worker;
@@ -66,6 +67,7 @@ fn sha(value: &str) -> bool {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, action] if mode == "daemon" && action == "serve" => api::serve(),
         [mode, args @ ..] if mode == "daemon" => daemon::execute(args),
         [mode, design, implementation] if mode == "worker" => {
             worker::execute(design, implementation)

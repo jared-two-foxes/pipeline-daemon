@@ -77,4 +77,39 @@ the logs, checkout, and Docker state before running
 
 `daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
-Submit jobs explicitly. Linear polling and webhooks are future work.
+Submit jobs explicitly through the CLI or the submission API. Linear polling
+and webhooks are future work.
+
+### Submit a ticket remotely
+
+Run the API as a second service using the same absolute
+`PIPELINE_DAEMON_STATE` as the daemon. The API needs access to the queue
+directory and Git. The worker credentials stay in the daemon's environment.
+
+```sh
+export PIPELINE_DAEMON_STATE=/var/lib/pipeline-daemon/queue
+export PIPELINE_API_TARGETS='OWNER/REPO@main,OWNER/OTHER@release'
+# Provide PIPELINE_API_TOKEN through your service manager or secret store.
+target/release/linear-ticket-worker daemon serve
+```
+
+Generate a dedicated random bearer token, for example with
+`openssl rand -hex 32`, and give it to authorized submitters. Each token holder
+can submit jobs for any configured repository and base branch pair.
+
+The API listens on `127.0.0.1:8787` by default. You can set
+`PIPELINE_API_BIND` to another loopback address and port. For remote access,
+route `/v1/jobs` through an HTTPS reverse proxy on the server. Have the proxy
+forward the Authorization header and apply its connection and rate limits.
+
+```sh
+curl --fail-with-body https://pipeline.example.com/v1/jobs \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"repository":"OWNER/REPO","base":"main","ticket":"SA-124"}'
+```
+
+A successful request returns HTTP 202 with the persistent job ID and
+`"state":"queued"`. HTTP 409 means an unfinished job already exists for the
+same repository and ticket. Use `daemon status JOB_ID` on the server to check
+progress. HTTP submission uses the same queue and processing order as the CLI.

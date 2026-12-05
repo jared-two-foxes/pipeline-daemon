@@ -56,7 +56,7 @@ fn worker_removed(cid: &Path) -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
-pub(crate) fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
+pub(crate) fn validate_repository(repository: &str) -> Result<()> {
     let Some((owner, repo)) = repository.split_once('/') else {
         bail!("Expected GitHub repository as OWNER/REPO");
     };
@@ -71,6 +71,11 @@ pub(crate) fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
         "Invalid GitHub repository name"
     );
+    Ok(())
+}
+
+pub(crate) fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
+    validate_repository(repository)?;
     let Some((team, number)) = ticket.split_once('-') else {
         bail!("Expected Linear ID such as SA-123");
     };
