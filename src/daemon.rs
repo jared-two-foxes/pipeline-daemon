@@ -57,11 +57,37 @@ struct Jobs {
     jobs: Vec<Job>,
 }
 
-struct Queue {
+#[derive(Debug)]
+pub(crate) enum SubmitError {
+    Invalid(anyhow::Error),
+    Duplicate,
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "{error}"),
+            Self::Duplicate => f.write_str("An unfinished job already exists for this repository and ticket"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+pub(crate) struct Queue {
     directory: PathBuf,
 }
 
 impl Queue {
+    pub(crate) fn from_env() -> Result<Self> {
+        let directory = PathBuf::from(env::var_os("PIPELINE_DAEMON_STATE")
+            .filter(|value| !value.is_empty())
+            .context("Set PIPELINE_DAEMON_STATE to the queue state directory")?);
+        fs::create_dir_all(&directory)?;
+        Ok(Self { directory: directory.canonicalize()? })
+    }
+
+
     fn lock(&self, name: &str) -> Result<File> {
         let path = self.directory.join(name);
         OpenOptions::new()
@@ -96,16 +122,16 @@ impl Queue {
         Ok(result)
     }
 
-    fn submit(&self, repository: &str, base: &str, ticket: &str) -> Result<u64> {
-        crate::supervisor::validate_inputs(repository, ticket)?;
-        crate::supervisor::validate_base(base)?;
+    pub(crate) fn submit(&self, repository: &str, base: &str, ticket: &str) -> Result<u64> {
+        crate::supervisor::validate_inputs(repository, ticket).map_err(SubmitError::Invalid)?;
+        crate::supervisor::validate_base(base).map_err(SubmitError::Invalid)?;
         self.access(true, |state| {
-            ensure!(
-                !state.jobs.iter().any(|job| job.state != State::Done
-                    && job.repository.eq_ignore_ascii_case(repository)
-                    && job.ticket == ticket),
-                "An unfinished job already exists for {repository} {ticket}"
-            );
+            if state.jobs.iter().any(|job| job.state != State::Done
+                && job.repository.eq_ignore_ascii_case(repository)
+                && job.ticket == ticket)
+            {
+                return Err(SubmitError::Duplicate.into());
+            }
             let id = state.last_id.checked_add(1).context("Job ID exhausted")?;
             state.last_id = id;
             state.jobs.push(Job {
@@ -201,11 +227,7 @@ impl Queue {
 }
 
 pub fn execute(args: &[String]) -> Result<()> {
-    let directory = PathBuf::from(env::var_os("PIPELINE_DAEMON_STATE")
-        .filter(|value| !value.is_empty())
-        .context("Set PIPELINE_DAEMON_STATE to the queue state directory")?);
-    fs::create_dir_all(&directory)?;
-    let queue = Queue { directory };
+    let queue = Queue::from_env()?;
     match args {
         [action, repository, base, ticket] if action == "submit" => {
             println!("{}", queue.submit(repository, base, ticket)?);
@@ -231,7 +253,7 @@ pub fn execute(args: &[String]) -> Result<()> {
         }
         [action] if action == "run" => queue.run(false)?,
         [action, once] if action == "run" && once == "--once" => queue.run(true)?,
-        _ => bail!("Usage: linear-ticket-worker daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | requeue JOB_ID | run [--once]"),
+        _ => bail!("Usage: linear-ticket-worker daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | requeue JOB_ID | run [--once] | serve"),
     }
     Ok(())
 }

@@ -1,0 +1,150 @@
+use crate::daemon::{Queue, SubmitError};
+use anyhow::{ensure, Context, Result};
+use axum::{
+    body::to_bytes,
+    extract::{Request, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::{env, net::SocketAddr, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, signal, sync::Semaphore, time::timeout};
+
+struct Server {
+    queue: Queue,
+    authorization: HeaderValue,
+    targets: Vec<Target>,
+    submissions: Arc<Semaphore>,
+}
+
+struct Target {
+    repository: String,
+    base: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    repository: String,
+    base: String,
+    ticket: String,
+}
+
+fn response(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+impl Server {
+    fn configure() -> Result<Self> {
+        let token = env::var("PIPELINE_API_TOKEN").context("Set PIPELINE_API_TOKEN")?;
+        ensure!(
+            (32..=256).contains(&token.len())
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "PIPELINE_API_TOKEN must be 32–256 characters using letters, numbers, hyphens, underscores, or dots"
+        );
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        authorization.set_sensitive(true);
+        let targets = env::var("PIPELINE_API_TARGETS")
+            .context("Set PIPELINE_API_TARGETS to comma-separated OWNER/REPO@BASE entries")?
+            .split(',')
+            .map(|entry| {
+                let (repository, base) = entry.trim().split_once('@')
+                    .context("Expected OWNER/REPO@BASE in PIPELINE_API_TARGETS")?;
+                crate::supervisor::validate_repository(repository)?;
+                crate::supervisor::validate_base(base)?;
+                Ok(Target { repository: repository.into(), base: base.into() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            queue: Queue::from_env()?,
+            authorization,
+            targets,
+            submissions: Arc::new(Semaphore::new(16)),
+        })
+    }
+}
+
+async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response {
+    let authorized = request.headers().get(header::AUTHORIZATION).is_some_and(|provided| {
+        bool::from(provided.as_bytes().ct_eq(server.authorization.as_bytes()))
+    });
+    if !authorized {
+        let mut reply = response(StatusCode::UNAUTHORIZED, "A valid bearer token is required");
+        reply.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return reply;
+    }
+    let is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected application/json");
+    }
+
+    let Ok(permit) = server.submissions.clone().try_acquire_owned() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, "Submission service is busy");
+    };
+    let body = match timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return response(StatusCode::BAD_REQUEST, "Request body is unreadable or exceeds 4 KiB"),
+        Err(_) => return response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"),
+    };
+    let Ok(job) = serde_json::from_slice::<Submission>(&body) else {
+        return response(StatusCode::BAD_REQUEST, "Expected repository, base, and ticket strings");
+    };
+    let Some(target) = server.targets.iter().find(|target| {
+        target.repository.eq_ignore_ascii_case(&job.repository) && target.base == job.base
+    }) else {
+        return response(StatusCode::FORBIDDEN, "Repository and base are outside the allowed targets");
+    };
+
+    let repository = target.repository.clone();
+    let base = target.base.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        server.queue.submit(&repository, &base, &job.ticket)
+    }).await {
+        Ok(Ok(id)) => (StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "queued" }))).into_response(),
+        Ok(Err(error)) if matches!(error.downcast_ref(), Some(SubmitError::Invalid(_))) => {
+            response(StatusCode::BAD_REQUEST, "Invalid ticket or target")
+        }
+        Ok(Err(error)) if matches!(error.downcast_ref(), Some(SubmitError::Duplicate)) => {
+            response(StatusCode::CONFLICT, "An unfinished job already exists for this repository and ticket")
+        }
+        other => {
+            eprintln!("Queue submission failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the job")
+        }
+    }
+}
+
+pub fn serve() -> Result<()> {
+    let address: SocketAddr = env::var("PIPELINE_API_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+        .parse()
+        .context("PIPELINE_API_BIND must be a socket address")?;
+    ensure!(address.ip().is_loopback(), "Bind to a loopback address and use an HTTPS reverse proxy for remote clients");
+    let server = Arc::new(Server::configure()?);
+
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+        let listener = TcpListener::bind(address).await.context("Binding submission API")?;
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        let routes = Router::new().route("/v1/jobs", post(submit)).with_state(server);
+        eprintln!("Ticket submission API listening on {}", listener.local_addr()?);
+        axum::serve(listener, routes)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = signal::ctrl_c() => {}
+                }
+            })
+            .await
+            .context("Serving ticket submissions")
+    })
+}
