@@ -42,4 +42,39 @@ The default job directory is `.ticket-worker/OWNER/REPO/LINEAR-ID/`. It contains
 
 Repeat the same command to resume from persisted Scaffold state or to reuse a current passing result. Stop and inspect a blocked run before changing scope or baseline. If cleanup cannot confirm the container has stopped, it keeps the lock and any recorded `cid`. Before removing the lock, verify in Docker that no worker is still using the checkout. If the container ID is unavailable, inspect containers for the job directory bind mount. A failed invocation may retain an older bundle for inspection. Use the exit status and the current `result.json` to identify a successful run.
 
-Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. A remote branch at another commit blocks publication. This prototype uses explicit manual dispatch. It has no background poller or webhook endpoint.
+Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. A remote branch at another commit blocks publication.
+
+## Run the queue on a dedicated server
+
+Build with Rust 1.89 or newer and configure Docker, the worker image,
+credentials, and model settings as above. The same Rust executable runs
+the queue and the ticket worker.
+
+```sh
+cargo build --locked --release
+export PIPELINE_DAEMON_STATE=/var/lib/pipeline-daemon/queue
+export TICKET_WORKER_STATE=/var/lib/pipeline-daemon/jobs
+export IMPLEMENTATION_MODEL='PI-PROVIDER/IMPLEMENTATION-MODEL'
+
+target/release/linear-ticket-worker daemon submit OWNER/REPO main SA-123
+target/release/linear-ticket-worker daemon status
+target/release/linear-ticket-worker daemon run
+```
+
+Give the service account exclusive write access to both state directories
+and use a persistent local filesystem that supports file locking and atomic
+rename. The queue stores jobs in `queue.json` and allows one unfinished job per
+repository and ticket. The Rust supervisor owns checkout reuse, container
+timeouts, cleanup, and result verification. A queue job is done when the
+supervisor exits successfully. Daemon dispatch omits `--publish`.
+
+Run the daemon in the foreground under a service manager. SIGTERM and SIGINT
+stop dispatch and drain the current job when sent to the daemon process.
+Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for
+the worker and its cleanup. A failed or interrupted job is blocked. Inspect
+the logs, checkout, and Docker state before running
+`linear-ticket-worker daemon requeue JOB_ID`.
+
+`daemon run --once` processes at most one queued job. Set
+`PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
+Submit jobs explicitly. Linear polling and webhooks are future work.
