@@ -1,11 +1,11 @@
-use crate::daemon::{Queue, SubmitError};
+use crate::daemon::{AnswerError, Queue, SubmitError};
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -72,6 +72,68 @@ fn is_authorized(server: &Server, headers: &HeaderMap) -> bool {
     headers.get(header::AUTHORIZATION).is_some_and(|provided| {
         bool::from(provided.as_bytes().ct_eq(server.authorization.as_bytes()))
     })
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerSubmission {
+    answer: String,
+}
+
+async fn answer_job(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<u64>,
+    request: Request,
+) -> Response {
+    if !is_authorized(&server, request.headers()) {
+        return unauthorized();
+    }
+    if !is_json(request.headers()) {
+        return response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected application/json");
+    }
+    let Ok(permit) = server.submissions.clone().try_acquire_owned() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, "Submission service is busy");
+    };
+    // The answer may be 8 KiB of text plus JSON escaping, so allow a larger body than submissions.
+    let body = match timeout(Duration::from_secs(5), to_bytes(request.into_body(), 16 * 1024)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return response(StatusCode::BAD_REQUEST, "Request body is unreadable or exceeds 16 KiB"),
+        Err(_) => return response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"),
+    };
+    let Ok(submission) = serde_json::from_slice::<AnswerSubmission>(&body) else {
+        return response(StatusCode::BAD_REQUEST, "Expected an answer string");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        server.queue.answer(id, &submission.answer)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "id": id, "state": "queued" })).into_response(),
+        Ok(Err(error)) => match error.downcast_ref::<AnswerError>() {
+            Some(AnswerError::NotFound) => response(StatusCode::NOT_FOUND, "No job has that ID"),
+            Some(AnswerError::NotAwaiting) => {
+                response(StatusCode::CONFLICT, "Only a job awaiting input can be answered")
+            }
+            Some(AnswerError::Invalid(message)) => response(StatusCode::BAD_REQUEST, message),
+            None => {
+                eprintln!("Answer failed: {error:?}");
+                response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the answer")
+            }
+        },
+        other => {
+            eprintln!("Answer failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the answer")
+        }
+    }
 }
 
 fn unauthorized() -> Response {
@@ -174,6 +236,7 @@ pub fn serve() -> Result<()> {
         let routes = Router::new()
             .route("/v1/jobs", get(list_jobs).post(submit))
             .route("/v1/jobs/{id}", get(show_job))
+            .route("/v1/jobs/{id}/answer", post(answer_job))
             .with_state(server);
         eprintln!("Ticket submission API listening on {}", listener.local_addr()?);
         axum::serve(listener, routes)

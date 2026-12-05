@@ -82,6 +82,25 @@ impl std::fmt::Display for SubmitError {
 
 impl std::error::Error for SubmitError {}
 
+#[derive(Debug)]
+pub(crate) enum AnswerError {
+    Invalid(String),
+    NotFound,
+    NotAwaiting,
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::NotFound => f.write_str("No job has that ID"),
+            Self::NotAwaiting => f.write_str("Only a job awaiting input can be answered"),
+        }
+    }
+}
+
+impl std::error::Error for AnswerError {}
+
 /// Read-only job view for the status API. It omits the operator's answer text.
 #[derive(Debug, Serialize)]
 pub(crate) struct JobStatus {
@@ -209,13 +228,19 @@ impl Queue {
 
     pub(crate) fn answer(&self, id: u64, text: &str) -> Result<()> {
         let text = text.trim();
-        ensure!(!text.is_empty(), "Answer must not be empty");
-        ensure!(text.len() <= MAX_ANSWER_BYTES, "Answer exceeds {MAX_ANSWER_BYTES} bytes");
+        if text.is_empty() {
+            return Err(AnswerError::Invalid("Answer must not be empty".into()).into());
+        }
+        if text.len() > MAX_ANSWER_BYTES {
+            return Err(AnswerError::Invalid(format!("Answer exceeds {MAX_ANSWER_BYTES} bytes")).into());
+        }
         self.access(true, |state| {
             let job = state.jobs.iter_mut()
                 .find(|job| job.id == id)
-                .context("No job has that ID")?;
-            ensure!(job.state == State::AwaitingInput, "Only a job awaiting input can be answered");
+                .ok_or(AnswerError::NotFound)?;
+            if job.state != State::AwaitingInput {
+                return Err(AnswerError::NotAwaiting.into());
+            }
             job.answer = Some(text.to_owned());
             job.state = State::Queued;
             job.detail = None;

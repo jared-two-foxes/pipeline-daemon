@@ -141,5 +141,22 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs/124 \
 `GET /v1/jobs` returns `{"jobs": [...]}` in queue order. `GET /v1/jobs/{id}`
 returns one job, or HTTP 404 if it does not exist. Each job includes `id`,
 `repository`, `base`, `ticket`, `state`, `attempts`, and `detail`. A job in
-`awaiting_input` has the model's question in `detail`. Answering still needs the
-CLI on the server, `daemon answer JOB_ID TEXT`.
+`awaiting_input` has the model's question in `detail`.
+
+Answer a question with `POST /v1/jobs/{id}/answer`. The body is a JSON object
+with a non-empty `answer` string of at most 8 KiB, and the request must use
+`Content-Type: application/json`. A successful answer returns HTTP 200 with
+`"state":"queued"`, and the job is retried with the answer. Responses:
+
+- 404: no job has that ID.
+- 409: the job is not `awaiting_input`, including a second answer to the same question.
+- 400: the body is malformed, has unknown fields, or the answer is empty or too long.
+
+```sh
+curl --fail-with-body https://pipeline.example.com/v1/jobs/124/answer \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"answer":"Use the release branch."}'
+```
+
+The CLI command `daemon answer JOB_ID TEXT` does the same thing on the server.
