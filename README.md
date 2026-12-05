@@ -68,6 +68,20 @@ repository and ticket. The Rust supervisor owns checkout reuse, container
 timeouts, cleanup, and result verification. A queue job is done when the
 supervisor exits successfully. Daemon dispatch omits `--publish`.
 
+When the model needs a human decision, the worker stops with exit status 75
+and the job enters `awaiting_input`. The daemon logs the question, stores it in
+`daemon status JOB_ID`, and continues with the next queued job. Answer it with:
+
+```sh
+target/release/linear-ticket-worker daemon answer JOB_ID 'Use the release branch.'
+```
+
+The answer requeues the job and is included in the prompt for every later attempt
+of that job. Only an `awaiting_input` job can be answered. The worker prompt asks
+the model to write `.scaffold/needs-input.md` before it stops. Rebuild the worker
+image after upgrading so the prompt and exit handling are included. If the model
+stops without writing that file, the job is blocked as before.
+
 Run the daemon in the foreground under a service manager. SIGTERM and SIGINT
 stop dispatch and drain the current job when sent to the daemon process.
 Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for
@@ -113,3 +127,36 @@ A successful request returns HTTP 202 with the persistent job ID and
 `"state":"queued"`. HTTP 409 means an unfinished job already exists for the
 same repository and ticket. Use `daemon status JOB_ID` on the server to check
 progress. HTTP submission uses the same queue and processing order as the CLI.
+
+Check queue status over the same API with the same bearer token. Both routes
+are read-only and omit operator answers:
+
+```sh
+curl --fail-with-body https://pipeline.example.com/v1/jobs \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}"
+curl --fail-with-body https://pipeline.example.com/v1/jobs/124 \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}"
+```
+
+`GET /v1/jobs` returns `{"jobs": [...]}` in queue order. `GET /v1/jobs/{id}`
+returns one job, or HTTP 404 if it does not exist. Each job includes `id`,
+`repository`, `base`, `ticket`, `state`, `attempts`, and `detail`. A job in
+`awaiting_input` has the model's question in `detail`.
+
+Answer a question with `POST /v1/jobs/{id}/answer`. The body is a JSON object
+with a non-empty `answer` string of at most 8 KiB, and the request must use
+`Content-Type: application/json`. A successful answer returns HTTP 200 with
+`"state":"queued"`, and the job is retried with the answer. Responses:
+
+- 404: no job has that ID.
+- 409: the job is not `awaiting_input`, including a second answer to the same question.
+- 400: the body is malformed, has unknown fields, or the answer is empty or too long.
+
+```sh
+curl --fail-with-body https://pipeline.example.com/v1/jobs/124/answer \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"answer":"Use the release branch."}'
+```
+
+The CLI command `daemon answer JOB_ID TEXT` does the same thing on the server.
