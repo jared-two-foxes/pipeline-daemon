@@ -68,6 +68,20 @@ repository and ticket. The Rust supervisor owns checkout reuse, container
 timeouts, cleanup, and result verification. A queue job is done when the
 supervisor exits successfully. Daemon dispatch omits `--publish`.
 
+When the model needs a human decision, the worker stops with exit status 75
+and the job enters `awaiting_input`. The daemon logs the question, stores it in
+`daemon status JOB_ID`, and continues with the next queued job. Answer it with:
+
+```sh
+target/release/linear-ticket-worker daemon answer JOB_ID 'Use the release branch.'
+```
+
+The answer requeues the job and is included in the prompt for every later attempt
+of that job. Only an `awaiting_input` job can be answered. The worker prompt asks
+the model to write `.scaffold/needs-input.md` before it stops. Rebuild the worker
+image after upgrading so the prompt and exit handling are included. If the model
+stops without writing that file, the job is blocked as before.
+
 Run the daemon in the foreground under a service manager. SIGTERM and SIGINT
 stop dispatch and drain the current job when sent to the daemon process.
 Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for

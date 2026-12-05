@@ -1,4 +1,7 @@
-use crate::{capture, git, run, sha, Checked, Job};
+use crate::{
+    capture, clear_input_request, git, read_input_request, run, sha, Checked, Job, NeedsInput,
+    ANSWER_ENV, NEEDS_INPUT_EXIT,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -159,6 +162,17 @@ pub fn execute(
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
     }
+    // Stage this attempt's operator answer, or drop one left by an earlier attempt.
+    let answer_file = work.join("operator-answer.md");
+    match env::var(ANSWER_ENV) {
+        Ok(answer) => fs::write(&answer_file, answer)?,
+        Err(_) => match fs::remove_file(&answer_file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Removing stale operator answer"),
+        },
+    }
+    clear_input_request(&work.join("repo"))?;
     let cid = lock_path.join("cid");
     let mut command = Command::new("timeout");
     command
@@ -211,14 +225,25 @@ pub fn execute(
         ]);
     }
     lock.worker_may_be_running = true;
-    run(command.args([
-        "--mount",
-        &format!("type=bind,src={},dst=/job", work.display()),
-        &image,
-        "worker",
-        design_model,
-        implementation_model,
-    ]))?;
+    let status = command
+        .args([
+            "--mount",
+            &format!("type=bind,src={},dst=/job", work.display()),
+            &image,
+            "worker",
+            design_model,
+            implementation_model,
+        ])
+        .status()
+        .context("Starting docker")?;
+    if status.code() == Some(NEEDS_INPUT_EXIT) {
+        // The container exited cleanly after the model asked for a decision.
+        lock.worker_may_be_running = false;
+        let question = read_input_request(&work.join("repo"))?
+            .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());
+        return Err(NeedsInput(question).into());
+    }
+    ensure!(status.success(), "docker exited with {status}");
     lock.worker_may_be_running = false;
     let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
     ensure!(
