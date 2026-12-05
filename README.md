@@ -127,3 +127,19 @@ A successful request returns HTTP 202 with the persistent job ID and
 `"state":"queued"`. HTTP 409 means an unfinished job already exists for the
 same repository and ticket. Use `daemon status JOB_ID` on the server to check
 progress. HTTP submission uses the same queue and processing order as the CLI.
+
+Check queue status over the same API with the same bearer token. Both routes
+are read-only and omit operator answers:
+
+```sh
+curl --fail-with-body https://pipeline.example.com/v1/jobs \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}"
+curl --fail-with-body https://pipeline.example.com/v1/jobs/124 \
+  -H "Authorization: Bearer ${PIPELINE_API_TOKEN}"
+```
+
+`GET /v1/jobs` returns `{"jobs": [...]}` in queue order. `GET /v1/jobs/{id}`
+returns one job, or HTTP 404 if it does not exist. Each job includes `id`,
+`repository`, `base`, `ticket`, `state`, `attempts`, and `detail`. A job in
+`awaiting_input` has the model's question in `detail`. Answering still needs the
+CLI on the server, `daemon answer JOB_ID TEXT`.

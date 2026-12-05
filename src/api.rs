@@ -2,10 +2,10 @@ use crate::daemon::{Queue, SubmitError};
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
-    extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::get,
     Json, Router,
 };
 use serde::Deserialize;
@@ -68,14 +68,50 @@ impl Server {
     }
 }
 
-async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response {
-    let authorized = request.headers().get(header::AUTHORIZATION).is_some_and(|provided| {
+fn is_authorized(server: &Server, headers: &HeaderMap) -> bool {
+    headers.get(header::AUTHORIZATION).is_some_and(|provided| {
         bool::from(provided.as_bytes().ct_eq(server.authorization.as_bytes()))
-    });
-    if !authorized {
-        let mut reply = response(StatusCode::UNAUTHORIZED, "A valid bearer token is required");
-        reply.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return reply;
+    })
+}
+
+fn unauthorized() -> Response {
+    let mut reply = response(StatusCode::UNAUTHORIZED, "A valid bearer token is required");
+    reply.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    reply
+}
+
+async fn list_jobs(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.statuses(None)).await {
+        Ok(Ok(jobs)) => Json(json!({ "jobs": jobs })).into_response(),
+        other => {
+            eprintln!("Queue status failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the queue")
+        }
+    }
+}
+
+async fn show_job(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.statuses(Some(id))).await {
+        Ok(Ok(jobs)) => match jobs.into_iter().next() {
+            Some(job) => Json(json!(job)).into_response(),
+            None => response(StatusCode::NOT_FOUND, "No job has that ID"),
+        },
+        other => {
+            eprintln!("Queue status failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the queue")
+        }
+    }
+}
+
+async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response {
+    if !is_authorized(&server, request.headers()) {
+        return unauthorized();
     }
     let is_json = request
         .headers()
@@ -135,7 +171,10 @@ pub fn serve() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let listener = TcpListener::bind(address).await.context("Binding submission API")?;
         let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-        let routes = Router::new().route("/v1/jobs", post(submit)).with_state(server);
+        let routes = Router::new()
+            .route("/v1/jobs", get(list_jobs).post(submit))
+            .route("/v1/jobs/{id}", get(show_job))
+            .with_state(server);
         eprintln!("Ticket submission API listening on {}", listener.local_addr()?);
         axum::serve(listener, routes)
             .with_graceful_shutdown(async move {

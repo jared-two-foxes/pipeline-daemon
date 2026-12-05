@@ -34,7 +34,7 @@ fn install_signal_handlers() -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Queued,
@@ -81,6 +81,32 @@ impl std::fmt::Display for SubmitError {
 }
 
 impl std::error::Error for SubmitError {}
+
+/// Read-only job view for the status API. It omits the operator's answer text.
+#[derive(Debug, Serialize)]
+pub(crate) struct JobStatus {
+    id: u64,
+    repository: String,
+    base: String,
+    ticket: String,
+    state: State,
+    attempts: u64,
+    detail: Option<String>,
+}
+
+impl From<&Job> for JobStatus {
+    fn from(job: &Job) -> Self {
+        Self {
+            id: job.id,
+            repository: job.repository.clone(),
+            base: job.base.clone(),
+            ticket: job.ticket.clone(),
+            state: job.state,
+            attempts: job.attempts,
+            detail: job.detail.clone(),
+        }
+    }
+}
 
 pub(crate) struct Queue {
     directory: PathBuf,
@@ -168,6 +194,16 @@ impl Queue {
             job.state = State::Running;
             job.attempts += 1;
             Ok(Some(job.clone()))
+        })
+    }
+
+    /// Returns all jobs in queue order, or only the job with `id`.
+    pub(crate) fn statuses(&self, id: Option<u64>) -> Result<Vec<JobStatus>> {
+        self.access(false, |state| {
+            Ok(state.jobs.iter()
+                .filter(|job| id.is_none_or(|id| job.id == id))
+                .map(JobStatus::from)
+                .collect())
         })
     }
 
