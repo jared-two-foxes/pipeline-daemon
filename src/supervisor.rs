@@ -56,7 +56,7 @@ fn worker_removed(cid: &Path) -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
-fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
+pub(crate) fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
     let Some((owner, repo)) = repository.split_once('/') else {
         bail!("Expected GitHub repository as OWNER/REPO");
     };
@@ -86,6 +86,11 @@ fn validate_inputs(repository: &str, ticket: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_base(base: &str) -> Result<()> {
+    ensure!(!base.starts_with('-'), "Invalid base branch");
+    run(Command::new("git").args(["check-ref-format", &format!("refs/heads/{base}")]))
+}
+
 pub fn execute(
     repository: &str,
     base: &str,
@@ -96,9 +101,8 @@ pub fn execute(
     publish: bool,
 ) -> Result<()> {
     validate_inputs(repository, ticket)?;
-    ensure!(!base.starts_with('-'), "Invalid base branch");
+    validate_base(base)?;
     ensure!(!design_model.trim().is_empty(), "Provide a Pi model");
-    run(Command::new("git").args(["check-ref-format", &format!("refs/heads/{base}")]))?;
     ensure!(
         env::var("LINEAR_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
         "Set a read-only LINEAR_API_KEY"
