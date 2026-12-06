@@ -142,6 +142,7 @@ pub fn execute(
         ticket: ticket.into(),
         branch,
         baseline: String::new(),
+        requirements: requirements.clone(),
     };
     prepare(&work, &remote, &mut job)?;
     let result = work.join("result.json");

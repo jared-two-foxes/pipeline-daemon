@@ -16,6 +16,10 @@ struct Job {
     ticket: String,
     branch: String,
     baseline: String,
+    /// Requirements text the attempt was started with. A changed document must not reuse
+    /// a checkout whose validation was done against different requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requirements: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

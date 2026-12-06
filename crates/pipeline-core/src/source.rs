@@ -68,8 +68,10 @@ impl WorkSource for Text {
         ensure!(
             (1..=64).contains(&reference.len())
                 && !reference.starts_with('-')
-                && reference.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-            "Text references use 1–64 letters, digits, hyphens, or underscores"
+                && reference
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'),
+            "Text references use 1–64 lowercase letters, digits, hyphens, or underscores"
         );
         // Branch and directory names are case-insensitive for the worker, so a text reference
         // must not alias a Linear ID.
@@ -94,10 +96,15 @@ impl WorkSource for Text {
             .with_context(|| format!("No requirements document at {}", path.display()))?;
         ensure!(metadata.is_file(), "Requirements document must be a regular file");
         let mut bytes = Vec::new();
+        // One byte past the limit detects an oversized document instead of truncating it.
         fs::File::open(&path)?
-            .take(MAX_REQUIREMENTS_BYTES)
+            .take(MAX_REQUIREMENTS_BYTES + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("Reading {}", path.display()))?;
+        ensure!(
+            bytes.len() as u64 <= MAX_REQUIREMENTS_BYTES,
+            "Requirements document is larger than 64 KiB"
+        );
         let text = String::from_utf8_lossy(&bytes).trim().to_owned();
         ensure!(!text.is_empty(), "Requirements document is empty");
         Ok(Some(text))
@@ -127,6 +134,7 @@ mod tests {
     #[test]
     fn text_references_are_branch_safe() {
         assert!(Text.validate_reference("release-notes_2").is_ok());
+        assert!(Text.validate_reference("Cache-Spec").is_err());
         assert!(Text.validate_reference("../etc").is_err());
         assert!(Text.validate_reference("has space").is_err());
         assert!(Text.validate_reference("-flag").is_err());
@@ -146,6 +154,15 @@ mod tests {
         env::set_var("PIPELINE_TEXT_SOURCE_DIR", directory.path());
         assert_eq!(Text.requirements("cache-spec").unwrap().as_deref(), Some("Add a cache."));
         assert!(Text.requirements("missing").is_err());
+        env::remove_var("PIPELINE_TEXT_SOURCE_DIR");
+    }
+
+    #[test]
+    fn oversized_requirements_are_rejected_not_truncated() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("big.md"), "x".repeat(64 * 1024 + 1)).unwrap();
+        env::set_var("PIPELINE_TEXT_SOURCE_DIR", directory.path());
+        assert!(Text.requirements("big").is_err());
         env::remove_var("PIPELINE_TEXT_SOURCE_DIR");
     }
 
