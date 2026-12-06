@@ -59,7 +59,7 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
-    command.args(["run", &job.repository, &job.base, &job.ticket]);
+    command.args(["run", &job.repository, &job.base, &job.ticket, "--source", &job.source]);
     if publish {
         command.arg("--publish");
     }
@@ -331,8 +331,13 @@ fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let queue = Queue::from_env()?;
     match args.as_slice() {
-        [action, repository, base, ticket] if action == "submit" => {
-            println!("{}", queue.submit(repository, base, ticket)?);
+        [action, repository, base, ticket, rest @ ..] if action == "submit" => {
+            let source = match rest {
+                [] => pipeline_core::source::DEFAULT_SOURCE,
+                [flag, name] if flag == "--source" => name.as_str(),
+                _ => bail!("Expected submit OWNER/REPO BASE REFERENCE [--source NAME]"),
+            };
+            println!("{}", queue.submit(repository, base, source, ticket)?);
         }
         [action, rest @ ..] if action == "status" && rest.len() <= 1 => {
             let id = rest.first().map(|value| value.parse::<u64>()).transpose()?;
@@ -347,7 +352,7 @@ fn run_cli() -> Result<()> {
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

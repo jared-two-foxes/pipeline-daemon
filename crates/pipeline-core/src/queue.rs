@@ -43,6 +43,9 @@ pub struct Job {
     pub repository: String,
     pub base: String,
     pub ticket: String,
+    /// Work source the reference belongs to. Queues written before sources existed are Linear.
+    #[serde(default = "default_source")]
+    pub source: String,
     pub state: State,
     pub attempts: u64,
     pub detail: Option<String>,
@@ -63,6 +66,10 @@ pub struct Job {
     /// Review feedback waiting for the next worker run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_feedback: Option<String>,
+}
+
+fn default_source() -> String {
+    crate::source::DEFAULT_SOURCE.into()
 }
 
 /// Something an operator may need to know about. Events form an outbox: they are kept
@@ -172,6 +179,7 @@ pub struct JobStatus {
     pub repository: String,
     pub base: String,
     pub ticket: String,
+    pub source: String,
     pub kind: JobKind,
     pub state: State,
     pub attempts: u64,
@@ -188,6 +196,7 @@ impl From<&Job> for JobStatus {
             repository: job.repository.clone(),
             base: job.base.clone(),
             ticket: job.ticket.clone(),
+            source: job.source.clone(),
             kind: job.kind,
             state: job.state,
             attempts: job.attempts,
@@ -257,12 +266,13 @@ impl Queue {
         }
     }
 
-    pub fn submit(&self, repository: &str, base: &str, ticket: &str) -> Result<u64> {
-        validate_inputs(repository, ticket).map_err(SubmitError::Invalid)?;
+    pub fn submit(&self, repository: &str, base: &str, source: &str, ticket: &str) -> Result<u64> {
+        validate_inputs(repository, source, ticket).map_err(SubmitError::Invalid)?;
         validate_base(base).map_err(SubmitError::Invalid)?;
         self.access(true, |state| {
             if state.jobs.iter().any(|job| job.state != State::Done
                 && job.repository.eq_ignore_ascii_case(repository)
+                && job.source == source
                 && job.ticket == ticket)
             {
                 return Err(SubmitError::Duplicate.into());
@@ -274,6 +284,7 @@ impl Queue {
                 repository: repository.into(),
                 base: base.into(),
                 ticket: ticket.into(),
+                source: source.into(),
                 state: State::Queued,
                 attempts: 0,
                 detail: None,
@@ -510,6 +521,7 @@ mod tests {
             repository: "owner/repo".into(),
             base: "main".into(),
             ticket: "SA-1".into(),
+            source: "linear".into(),
             state,
             attempts: 1,
             detail: Some("Which branch?".into()),
@@ -631,6 +643,19 @@ mod tests {
     #[test]
     fn awaiting_review_blocks_duplicate_submission() {
         let (_directory, queue) = queue_with(State::AwaitingReview, None);
-        assert!(queue.submit("owner/repo", "main", "SA-1").is_err());
+        assert!(queue.submit("owner/repo", "main", "linear", "SA-1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn jobs_saved_before_sources_load_as_linear() {
+        let saved = r#"{"id":7,"repository":"owner/repo","base":"main","ticket":"SA-7",
+            "state":"queued","attempts":0,"detail":null}"#;
+        let job: Job = serde_json::from_str(saved).unwrap();
+        assert_eq!(job.source, "linear");
     }
 }

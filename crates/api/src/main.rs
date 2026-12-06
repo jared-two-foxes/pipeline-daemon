@@ -38,6 +38,12 @@ struct Submission {
     repository: String,
     base: String,
     ticket: String,
+    #[serde(default = "default_source")]
+    source: String,
+}
+
+fn default_source() -> String {
+    pipeline_core::source::DEFAULT_SOURCE.into()
 }
 
 fn response(status: StatusCode, message: &str) -> Response {
@@ -210,9 +216,10 @@ async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response
 
     let repository = target.repository.clone();
     let base = target.base.clone();
+    let source = job.source.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        server.queue.submit(&repository, &base, &job.ticket)
+        server.queue.submit(&repository, &base, &source, &job.ticket)
     }).await {
         Ok(Ok(id)) => (StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "queued" }))).into_response(),
         Ok(Err(error)) if matches!(error.downcast_ref(), Some(SubmitError::Invalid(_))) => {

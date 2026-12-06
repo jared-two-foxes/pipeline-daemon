@@ -173,7 +173,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::env::set_var("PIPELINE_DAEMON_STATE", directory.path());
         let queue = Queue::from_env().unwrap();
-        let id = queue.submit("owner/repo", "main", "SA-1").unwrap();
+        let id = queue.submit("owner/repo", "main", "linear", "SA-1").unwrap();
         queue.claim().unwrap();
         queue.record_outcome(id, pipeline_core::queue::State::Blocked, "exit status: 1".into(), None).unwrap();
 

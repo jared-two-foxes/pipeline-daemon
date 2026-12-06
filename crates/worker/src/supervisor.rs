@@ -61,22 +61,40 @@ fn worker_removed(cid: &Path) -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
+/// Writes `text` to `path`, or removes a file left by an earlier attempt when there is none.
+fn stage(path: &Path, text: Option<&str>) -> Result<()> {
+    match text {
+        Some(text) => fs::write(path, text).with_context(|| format!("Writing {}", path.display())),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("Removing {}", path.display())),
+        },
+    }
+}
+
 pub fn execute(
     repository: &str,
     base: &str,
+    source: &str,
     ticket: &str,
     design_model: &str,
     implementation_model: &str,
     review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
-    validate_inputs(repository, ticket)?;
+    validate_inputs(repository, source, ticket)?;
     validate_base(base)?;
+    let work_source = pipeline_core::source::lookup(source)?;
     ensure!(!design_model.trim().is_empty(), "Provide a Pi model");
-    ensure!(
-        env::var("LINEAR_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
-        "Set a read-only LINEAR_API_KEY"
-    );
+    for name in work_source.required_env() {
+        ensure!(
+            env::var(name).is_ok_and(|key| !key.trim().is_empty()),
+            "Set {name} for the {source} work source"
+        );
+    }
+    // Read before any lock or checkout exists, so a missing document fails fast.
+    let requirements = work_source.requirements(ticket)?;
     let seconds: u32 = env::var("TICKET_WORKER_TIMEOUT")
         .unwrap_or_else(|_| "3600".into())
         .parse()?;
@@ -124,6 +142,7 @@ pub fn execute(
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
     }
+    stage(&work.join("requirements.md"), requirements.as_deref())?;
     // Stage this attempt's operator answer, or drop one left by an earlier attempt.
     let answer_file = work.join("operator-answer.md");
     match env::var(ANSWER_ENV) {
@@ -178,13 +197,13 @@ pub fn execute(
             "--env",
             "GIT_COMMITTER_EMAIL=ticket-worker@users.noreply.github.com",
         ]);
-    for name in [
-        "LINEAR_API_KEY",
+    // Forward only the credentials this source needs, plus the model providers.
+    for name in work_source.required_env().iter().copied().chain([
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OPENCODE_API_KEY",
         "REVIEW_ESCALATION_MODELS",
-    ] {
+    ]) {
         if env::var_os(name).is_some() {
             command.args(["--env", name]);
         }

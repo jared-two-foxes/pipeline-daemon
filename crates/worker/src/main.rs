@@ -78,15 +78,20 @@ fn run_cli() -> Result<()> {
             worker::execute(design, implementation)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
-            let (model, publish) = match rest {
-                [] => (None, false),
-                [flag] if flag == "--publish" => (None, true),
-                [model] if !model.starts_with('-') => (Some(model.as_str()), false),
-                [model, flag] if !model.starts_with('-') && flag == "--publish" => {
-                    (Some(model.as_str()), true)
+            let mut source = pipeline_core::source::DEFAULT_SOURCE;
+            let mut model = None;
+            let mut publish = false;
+            let mut options = rest.iter();
+            while let Some(argument) = options.next() {
+                match argument.as_str() {
+                    "--publish" => publish = true,
+                    "--source" => {
+                        source = options.next().context("--source needs a name")?.as_str();
+                    }
+                    value if !value.starts_with('-') && model.is_none() => model = Some(value),
+                    _ => bail!("Expected optional --source NAME, PI-MODEL, and --publish"),
                 }
-                _ => bail!("Expected optional PI-MODEL followed by optional --publish"),
-            };
+            }
             let implementation = model_env("IMPLEMENTATION_MODEL")?
                 .or_else(|| model.map(str::to_owned))
                 .context("Set IMPLEMENTATION_MODEL or supply a positional Pi model")?;
@@ -94,6 +99,7 @@ fn run_cli() -> Result<()> {
             supervisor::execute(
                 repository,
                 base,
+                source,
                 ticket,
                 model.unwrap_or(&implementation),
                 &implementation,
@@ -102,7 +108,7 @@ fn run_cli() -> Result<()> {
             )
         }
         _ => bail!(
-            "Usage: linear-ticket-worker run OWNER/REPO BASE LINEAR-ID [PI-MODEL] [--publish]"
+            "Usage: linear-ticket-worker run OWNER/REPO BASE REFERENCE [--source NAME] [PI-MODEL] [--publish]"
         ),
     }
 }
