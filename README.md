@@ -73,7 +73,9 @@ and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
 repository and ticket. The Rust supervisor owns checkout reuse, container
 timeouts, cleanup, and result verification. A queue job is done when the
-supervisor exits successfully. Daemon dispatch omits `--publish`.
+supervisor exits successfully. Daemon dispatch publishes a draft PR for each
+successful ticket run, using `--publish`. Set `PIPELINE_PUBLISH=0` to turn this off.
+Publishing needs host Git push access and `gh` write access to the repository.
 
 When the model needs a human decision, the worker stops with exit status 75
 and the job enters `awaiting_input`. The daemon logs the question, stores it in
@@ -95,6 +97,26 @@ Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for
 the worker and its cleanup. A failed or interrupted job is blocked. Inspect
 the logs, checkout, and Docker state before running
 `pipeline-daemon requeue JOB_ID`.
+
+After a ticket run succeeds, the daemon looks for a pull request from
+`ticket-worker/<ticket>` into the base branch. If one exists, the job waits in
+`awaiting_review` and finishes when the PR is merged or closed without merge.
+The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
+default) using the host's `gh` login.
+
+Review feedback starts a revision. Only changes requested in a review, and inline
+review comments, from users with write access start one. The daemon's own
+comments are ignored. The revision run pushes a fast-forward commit to the PR
+branch and returns the job to `awaiting_review`. Reviewers may push commits too.
+If the branch has diverged from the last checked commit, the job blocks. Each job
+gets `PIPELINE_REVISION_LIMIT` revision rounds (default 3, up to 20). After that,
+the job waits in `awaiting_input` with the pending feedback. An operator answer
+starts a fresh round budget.
+
+To see how a job's PR feedback is being handled, run
+`pipeline-daemon reviews JOB_ID`. It shows the round count, the pending feedback,
+and each review or comment on the PR with its status: `pending`, `handled`, or
+ignored, with the reason.
 
 `pipeline-daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).

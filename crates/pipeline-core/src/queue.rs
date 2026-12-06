@@ -22,8 +22,19 @@ pub enum State {
     Running,
     /// The model asked for a human decision. The daemon keeps going and waits for an answer.
     AwaitingInput,
+    /// A pull request is open for this ticket. The daemon waits for it to be merged or closed.
+    AwaitingReview,
     Blocked,
     Done,
+}
+
+/// What a queued job does. Ticket runs create work. Revision runs address review feedback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    #[default]
+    Ticket,
+    Revision,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +49,20 @@ pub struct Job {
     /// Operator answer to the most recent question, passed to every later attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    #[serde(default)]
+    pub kind: JobKind,
+    /// Pull request for this ticket, polled until it is merged or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_number: Option<u64>,
+    /// Revision rounds started since the last operator answer.
+    #[serde(default)]
+    pub revisions: u64,
+    /// Review items already handled, as `review:ID` or `comment:ID`, so each is processed once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handled_reviews: Vec<String>,
+    /// Review feedback waiting for the next worker run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_feedback: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -89,9 +114,13 @@ pub struct JobStatus {
     pub repository: String,
     pub base: String,
     pub ticket: String,
+    pub kind: JobKind,
     pub state: State,
     pub attempts: u64,
     pub detail: Option<String>,
+    pub pull_number: Option<u64>,
+    pub revisions: u64,
+    pub revision_pending: bool,
 }
 
 impl From<&Job> for JobStatus {
@@ -101,9 +130,13 @@ impl From<&Job> for JobStatus {
             repository: job.repository.clone(),
             base: job.base.clone(),
             ticket: job.ticket.clone(),
+            kind: job.kind,
             state: job.state,
             attempts: job.attempts,
             detail: job.detail.clone(),
+            pull_number: job.pull_number,
+            revisions: job.revisions,
+            revision_pending: job.review_feedback.is_some(),
         }
     }
 }
@@ -187,6 +220,11 @@ impl Queue {
                 attempts: 0,
                 detail: None,
                 answer: None,
+                kind: JobKind::Ticket,
+                pull_number: None,
+                revisions: 0,
+                handled_reviews: Vec::new(),
+                review_feedback: None,
             });
             Ok(id)
         })
@@ -225,6 +263,8 @@ impl Queue {
             job.answer = Some(text.to_owned());
             job.state = State::Queued;
             job.detail = None;
+            // An answer is an operator decision, so it starts a fresh round budget.
+            job.revisions = 0;
             Ok(())
         })
     }
@@ -269,12 +309,72 @@ impl Queue {
     }
 
     /// Records the result of a dispatched job. The job must still be running.
-    pub fn record_outcome(&self, id: u64, state: State, detail: String) -> Result<()> {
+    pub fn record_outcome(&self, id: u64, state: State, detail: String, pull_number: Option<u64>) -> Result<()> {
         self.access(true, |jobs| {
             let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
                 .context("Running job is missing from the queue")?;
             ensure!(entry.state == State::Running, "Job is no longer running");
             entry.state = state;
+            entry.detail = Some(detail);
+            if let Some(number) = pull_number {
+                entry.pull_number = Some(number);
+            }
+            // Feedback is delivered once the run succeeds and the job waits for review again.
+            if matches!(state, State::AwaitingReview | State::Done) {
+                entry.review_feedback = None;
+                entry.kind = JobKind::Ticket;
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns jobs waiting for their pull request to be merged or closed.
+    pub fn review_jobs(&self) -> Result<Vec<Job>> {
+        Ok(self.jobs(None)?.into_iter().filter(|job| job.state == State::AwaitingReview).collect())
+    }
+
+    /// Records review items as handled. When `feedback` is set, the job is queued for a
+    /// revision run, or waits for an operator once `limit` revision rounds have run.
+    pub fn apply_feedback(&self, id: u64, handled: &[String], feedback: Option<String>, limit: u64) -> Result<()> {
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+                .context("Job is missing from the queue")?;
+            ensure!(entry.state == State::AwaitingReview, "Job is not awaiting review");
+            for key in handled {
+                if !entry.handled_reviews.contains(key) {
+                    entry.handled_reviews.push(key.clone());
+                }
+            }
+            let Some(text) = feedback else {
+                return Ok(());
+            };
+            let pending = match entry.review_feedback.take() {
+                Some(earlier) => format!("{earlier}\n\n{text}"),
+                None => text,
+            };
+            if entry.revisions >= limit {
+                entry.state = State::AwaitingInput;
+                entry.detail = Some(format!(
+                    "Review round limit of {limit} reached. Answer to start another revision. Pending review feedback:\n\n{pending}"
+                ));
+            } else {
+                entry.state = State::Queued;
+                entry.kind = JobKind::Revision;
+                entry.revisions += 1;
+                entry.detail = None;
+            }
+            entry.review_feedback = Some(pending);
+            Ok(())
+        })
+    }
+
+    /// Finishes a job whose pull request was merged or closed.
+    pub fn complete_review(&self, id: u64, detail: String) -> Result<()> {
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+                .context("Job is missing from the queue")?;
+            ensure!(entry.state == State::AwaitingReview, "Job is not awaiting review");
+            entry.state = State::Done;
             entry.detail = Some(detail);
             Ok(())
         })
@@ -297,6 +397,11 @@ mod tests {
             attempts: 1,
             detail: Some("Which branch?".into()),
             answer: answer.map(str::to_owned),
+            kind: JobKind::Ticket,
+            pull_number: None,
+            revisions: 0,
+            handled_reviews: Vec::new(),
+            review_feedback: None,
         };
         let jobs = Jobs { last_id: 1, jobs: vec![job] };
         fs::write(directory.path().join("queue.json"), serde_json::to_vec(&jobs).unwrap()).unwrap();
@@ -345,6 +450,34 @@ mod tests {
     #[test]
     fn record_outcome_requires_a_running_job() {
         let (_directory, queue) = queue_with(State::Queued, None);
-        assert!(queue.record_outcome(1, State::Done, "ok".into()).is_err());
+        assert!(queue.record_outcome(1, State::Done, "ok".into(), None).is_err());
+    }
+
+    #[test]
+    fn record_outcome_keeps_the_pull_request_number() {
+        let (_directory, queue) = queue_with(State::Running, None);
+        queue.record_outcome(1, State::AwaitingReview, "PR open".into(), Some(7)).unwrap();
+        let job = stored(&queue);
+        assert_eq!(job.state, State::AwaitingReview);
+        assert_eq!(job.pull_number, Some(7));
+        assert_eq!(queue.review_jobs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn complete_review_finishes_only_awaiting_review_jobs() {
+        let (_directory, queue) = queue_with(State::Running, None);
+        assert!(queue.complete_review(1, "merged".into()).is_err());
+        queue.record_outcome(1, State::AwaitingReview, "PR open".into(), Some(7)).unwrap();
+        queue.complete_review(1, "PR #7 merged".into()).unwrap();
+        let job = stored(&queue);
+        assert_eq!(job.state, State::Done);
+        assert_eq!(job.detail.as_deref(), Some("PR #7 merged"));
+        assert!(queue.review_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn awaiting_review_blocks_duplicate_submission() {
+        let (_directory, queue) = queue_with(State::AwaitingReview, None);
+        assert!(queue.submit("owner/repo", "main", "SA-1").is_err());
     }
 }

@@ -1,11 +1,14 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
 use anyhow::{bail, ensure, Context, Result};
+mod github;
+
 use pipeline_core::{
-    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER},
+    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
     queue::{Job, Queue, State},
 };
 use std::{
+    collections::HashMap,
     env,
     io::{BufRead, BufReader},
     os::unix::process::CommandExt,
@@ -13,7 +16,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -51,17 +54,23 @@ fn worker_binary() -> PathBuf {
 
 /// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
 /// log, and the worker's input request marker is captured from it.
-fn dispatch(worker: &Path, job: &Job) -> (State, String) {
+fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
+    command.args(["run", &job.repository, &job.base, &job.ticket]);
+    if publish {
+        command.arg("--publish");
+    }
     command
-        .args(["run", &job.repository, &job.base, &job.ticket])
         .process_group(0)
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
     if let Some(answer) = &job.answer {
         command.env(ANSWER_ENV, answer);
+    }
+    if let Some(feedback) = &job.review_feedback {
+        command.env(REVIEW_ENV, feedback);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -93,6 +102,109 @@ fn dispatch(worker: &Path, job: &Job) -> (State, String) {
     }
 }
 
+/// Whether successful ticket runs publish a draft PR. Enabled unless `PIPELINE_PUBLISH=0`.
+fn publish_enabled() -> Result<bool> {
+    match env::var("PIPELINE_PUBLISH") {
+        Err(env::VarError::NotPresent) => Ok(true),
+        Ok(value) => match value.trim() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => bail!("PIPELINE_PUBLISH must be 0, 1, true, or false"),
+        },
+        Err(error) => Err(error).context("Reading PIPELINE_PUBLISH"),
+    }
+}
+
+/// The pull request for a ticket job's branch, if one exists.
+fn pull_request_for(job: &Job) -> Result<Option<u64>> {
+    let branch = format!("ticket-worker/{}", job.ticket.to_ascii_lowercase());
+    github::find_pull_request(&job.repository, &job.base, &branch)
+}
+
+/// Largest feedback text handed to a revision run.
+const MAX_FEEDBACK_CHARS: usize = 16 * 1024;
+
+/// Checks each awaiting-review job once. A merged or closed pull request finishes its job.
+/// New change requests from users with write access start a revision, up to `limit` rounds.
+fn poll_reviews(queue: &Queue, limit: u64) -> Result<()> {
+    let jobs = queue.review_jobs()?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let me = github::current_login()?;
+    let mut write_access: HashMap<String, bool> = HashMap::new();
+    for job in jobs {
+        if let Err(error) = review_job(queue, &job, limit, &me, &mut write_access) {
+            eprintln!("Job {}: checking the pull request failed: {error:#}", job.id);
+        }
+    }
+    Ok(())
+}
+
+fn review_job(
+    queue: &Queue,
+    job: &Job,
+    limit: u64,
+    me: &str,
+    write_access: &mut HashMap<String, bool>,
+) -> Result<()> {
+    let Some(number) = job.pull_number else { return Ok(()) };
+    let pull = github::pull_request(&job.repository, number)?;
+    if pull.merged() {
+        return queue.complete_review(job.id, format!("PR #{number} merged"));
+    }
+    if pull.state == "closed" {
+        return queue.complete_review(job.id, format!("PR #{number} closed without merge"));
+    }
+
+    let mut handled = Vec::new();
+    let mut requests = Vec::new();
+    for item in github::feedback(&job.repository, number)? {
+        if job.handled_reviews.contains(&item.key) || handled.contains(&item.key) {
+            continue;
+        }
+        handled.push(item.key.clone());
+        // The daemon's own comments and items that request nothing never start a revision.
+        let Some(text) = item.text.as_deref() else { continue };
+        if item.author == me {
+            continue;
+        }
+        let allowed = match write_access.get(&item.author) {
+            Some(allowed) => *allowed,
+            None => {
+                let allowed = github::has_write_access(&job.repository, &item.author)?;
+                write_access.insert(item.author.clone(), allowed);
+                allowed
+            }
+        };
+        if allowed {
+            requests.push(format!("From @{} ({}):\n{text}", item.author, item.at));
+        }
+    }
+    let feedback = (!requests.is_empty()).then(|| truncate_chars(&requests.join("\n\n"), MAX_FEEDBACK_CHARS));
+    queue.apply_feedback(job.id, &handled, feedback, limit)
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(limit).collect();
+    cut.push_str("\n\n[Feedback truncated]");
+    cut
+}
+
+/// Maximum revision rounds per job before an operator must answer. `PIPELINE_REVISION_LIMIT`.
+fn revision_limit() -> Result<u64> {
+    let limit: u64 = match env::var("PIPELINE_REVISION_LIMIT") {
+        Ok(value) => value.parse().context("PIPELINE_REVISION_LIMIT must be a whole number")?,
+        Err(env::VarError::NotPresent) => 3,
+        Err(error) => return Err(error).context("Reading PIPELINE_REVISION_LIMIT"),
+    };
+    ensure!(limit <= 20, "PIPELINE_REVISION_LIMIT must be 0–20");
+    Ok(limit)
+}
+
 fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     // Keep the lock file open for the whole run so a second daemon cannot start.
     let _lock = queue.acquire_daemon_lock()?;
@@ -102,15 +214,46 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         Err(error) => return Err(error).context("Reading PIPELINE_DAEMON_POLL_MS"),
     };
     ensure!((1..=60_000).contains(&poll_ms), "Polling interval must be 1–60000 ms");
+    let review_ms: u64 = match env::var("PIPELINE_REVIEW_POLL_MS") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => 60_000,
+        Err(error) => return Err(error).context("Reading PIPELINE_REVIEW_POLL_MS"),
+    };
+    ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
+    let publish = publish_enabled()?;
+    let limit = revision_limit()?;
+    if publish {
+        eprintln!("Publishing draft PRs for successful ticket runs (set PIPELINE_PUBLISH=0 to disable)");
+    }
     let worker = worker_binary();
     install_signal_handlers()?;
     queue.recover_interrupted()?;
+    // Poll reviews on the first pass, then at most once per review interval.
+    let mut last_review: Option<Instant> = None;
 
     while !STOP.load(Ordering::Relaxed) {
+        if last_review.is_none_or(|at| at.elapsed() >= Duration::from_millis(review_ms)) {
+            if let Err(error) = poll_reviews(queue, limit) {
+                eprintln!("Checking reviews failed: {error:#}");
+            }
+            last_review = Some(Instant::now());
+        }
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            let (state, detail) = dispatch(&worker, &job);
-            queue.record_outcome(job.id, state, detail.clone())?;
+            let (mut state, mut detail) = dispatch(&worker, &job, publish);
+            let mut pull_number = None;
+            if state == State::Done {
+                match pull_request_for(&job) {
+                    Ok(Some(number)) => {
+                        state = State::AwaitingReview;
+                        detail = format!("PR #{number} open");
+                        pull_number = Some(number);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Job {}: looking up the pull request failed: {error:#}", job.id),
+                }
+            }
+            queue.record_outcome(job.id, state, detail.clone(), pull_number)?;
             if state == State::AwaitingInput {
                 eprintln!("Job {} is awaiting input: {detail}", job.id);
                 eprintln!("Answer with: pipeline-daemon answer {} TEXT", job.id);
@@ -133,6 +276,44 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     Ok(())
 }
 
+/// Shows how a job's pull request feedback is being handled, so an operator can see why a
+/// comment did or did not start a revision.
+fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
+    let job = queue.jobs(Some(id))?.into_iter().next().context("No job has that ID")?;
+    let number = job.pull_number.context("This job has no pull request")?;
+    let state = serde_json::to_value(job.state)?;
+    println!("Job {id} ({}) PR #{number}: {}", job.ticket, state.as_str().unwrap_or_default());
+    println!("Revision rounds: {} of {}", job.revisions, revision_limit()?);
+    match &job.review_feedback {
+        Some(feedback) => println!("Pending feedback:\n{feedback}"),
+        None => println!("Pending feedback: none"),
+    }
+    let me = github::current_login()?;
+    let mut write_access: HashMap<String, bool> = HashMap::new();
+    println!("Pull request items:");
+    for item in github::feedback(&job.repository, number)? {
+        let status = if job.handled_reviews.contains(&item.key) {
+            "handled"
+        } else if item.author == me {
+            "ignored (daemon's own comment)"
+        } else if item.text.is_none() {
+            "ignored (requests no change)"
+        } else {
+            let allowed = match write_access.get(&item.author) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed = github::has_write_access(&job.repository, &item.author)?;
+                    write_access.insert(item.author.clone(), allowed);
+                    allowed
+                }
+            };
+            if allowed { "pending" } else { "ignored (no write access)" }
+        };
+        println!("  {} @{} {}: {status}", item.key, item.author, item.at);
+    }
+    Ok(())
+}
+
 fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let queue = Queue::from_env()?;
@@ -150,9 +331,10 @@ fn run_cli() -> Result<()> {
             println!("Job {id} requeued with the answer");
         }
         [action, id] if action == "requeue" => queue.requeue(id.parse()?)?,
+        [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

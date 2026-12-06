@@ -14,6 +14,8 @@ pub const NEEDS_INPUT_EXIT: i32 = 75;
 pub const NEEDS_INPUT_MARKER: &str = "needs-input: ";
 /// Environment variable the daemon uses to pass an operator's answer to the supervisor.
 pub const ANSWER_ENV: &str = "TICKET_WORKER_ANSWER";
+/// Environment variable carrying pending review feedback for a revision run.
+pub const REVIEW_ENV: &str = "TICKET_WORKER_REVIEW";
 /// Checkout-relative file the model writes when it needs a human decision.
 /// `.scaffold/` is excluded from git by the supervisor.
 pub const INPUT_REQUEST: &str = ".scaffold/needs-input.md";
