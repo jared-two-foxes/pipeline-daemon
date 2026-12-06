@@ -73,7 +73,9 @@ and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
 repository and ticket. The Rust supervisor owns checkout reuse, container
 timeouts, cleanup, and result verification. A queue job is done when the
-supervisor exits successfully. Daemon dispatch omits `--publish`.
+supervisor exits successfully. Daemon dispatch publishes a draft PR for each
+successful ticket run, using `--publish`. Set `PIPELINE_PUBLISH=0` to turn this off.
+Publishing needs host Git push access and `gh` write access to the repository.
 
 When the model needs a human decision, the worker stops with exit status 75
 and the job enters `awaiting_input`. The daemon logs the question, stores it in

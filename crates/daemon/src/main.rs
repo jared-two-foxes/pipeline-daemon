@@ -53,12 +53,15 @@ fn worker_binary() -> PathBuf {
 
 /// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
 /// log, and the worker's input request marker is captured from it.
-fn dispatch(worker: &Path, job: &Job) -> (State, String) {
+fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
+    command.args(["run", &job.repository, &job.base, &job.ticket]);
+    if publish {
+        command.arg("--publish");
+    }
     command
-        .args(["run", &job.repository, &job.base, &job.ticket])
         .process_group(0)
         .stdin(Stdio::null())
         .stderr(Stdio::piped());
@@ -92,6 +95,19 @@ fn dispatch(worker: &Path, job: &Job) -> (State, String) {
         ),
         Ok(status) => (State::Blocked, status.to_string()),
         Err(error) => (State::Blocked, format!("Waiting for worker: {error}")),
+    }
+}
+
+/// Whether successful ticket runs publish a draft PR. Enabled unless `PIPELINE_PUBLISH=0`.
+fn publish_enabled() -> Result<bool> {
+    match env::var("PIPELINE_PUBLISH") {
+        Err(env::VarError::NotPresent) => Ok(true),
+        Ok(value) => match value.trim() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => bail!("PIPELINE_PUBLISH must be 0, 1, true, or false"),
+        },
+        Err(error) => Err(error).context("Reading PIPELINE_PUBLISH"),
     }
 }
 
@@ -138,6 +154,10 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         Err(error) => return Err(error).context("Reading PIPELINE_REVIEW_POLL_MS"),
     };
     ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
+    let publish = publish_enabled()?;
+    if publish {
+        eprintln!("Publishing draft PRs for successful ticket runs (set PIPELINE_PUBLISH=0 to disable)");
+    }
     let worker = worker_binary();
     install_signal_handlers()?;
     queue.recover_interrupted()?;
@@ -153,7 +173,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         }
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            let (mut state, mut detail) = dispatch(&worker, &job);
+            let (mut state, mut detail) = dispatch(&worker, &job, publish);
             let mut pull_number = None;
             if state == State::Done {
                 match pull_request_for(&job) {
