@@ -73,12 +73,13 @@ pub fn render(event: &Event) -> String {
             event.ticket,
             event.pull_number.unwrap_or_default()
         ),
-        EventKind::Finished => format!(":tada: *{}* finished ({job})", event.ticket),
+        EventKind::Finished => format!(":tada: *{}* ticket complete ({job})", event.ticket),
+        EventKind::Milestone => format!(":seedling: *{}* {} ({job})", event.ticket, event.detail.trim()),
     }];
     if let Some(number) = event.pull_number {
         lines.push(format!("https://github.com/{}/pull/{number}", event.repository));
     }
-    if !event.detail.trim().is_empty() {
+    if !event.detail.trim().is_empty() && event.kind != EventKind::Milestone {
         lines.push(quote(event.detail.trim()));
     }
     match event.kind {
@@ -90,7 +91,7 @@ pub fn render(event: &Event) -> String {
             "Inspect the checkout, then: `pipeline-daemon requeue {}`",
             event.job_id
         )),
-        EventKind::PullRequestOpened | EventKind::Finished => {}
+        EventKind::PullRequestOpened | EventKind::Finished | EventKind::Milestone => {}
     }
     lines.join("\n")
 }
@@ -200,5 +201,14 @@ mod tests {
         std::env::set_var("PIPELINE_SLACK_WEBHOOK_URL", "http://example.test/hook");
         assert!(Slack::from_env().is_err());
         std::env::remove_var("PIPELINE_SLACK_WEBHOOK_URL");
+    }
+
+    #[test]
+    fn milestones_and_ticket_completion_are_distinct() {
+        let milestone = render(&event(EventKind::Milestone, "Design ready for SA-1; implementing next."));
+        assert!(milestone.contains(":seedling:") && milestone.contains("Design ready"));
+        assert!(!milestone.contains("> "), "milestone text is not quoted as model output");
+        let complete = render(&event(EventKind::Finished, "PR #7 merged"));
+        assert!(complete.contains("ticket complete"));
     }
 }

@@ -5,7 +5,7 @@ mod github;
 mod notify;
 
 use pipeline_core::{
-    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
+    input::{ANSWER_ENV, MILESTONE_MARKER, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
     queue::{Job, Queue, State},
 };
 use std::{
@@ -55,7 +55,7 @@ fn worker_binary() -> PathBuf {
 
 /// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
 /// log, and the worker's input request marker is captured from it.
-fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
+fn dispatch(worker: &Path, queue: &Queue, job: &Job, publish: bool) -> (State, String) {
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
@@ -78,12 +78,22 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
         Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
     };
     let stderr = child.stderr.take().expect("stderr is piped");
+    let milestones = queue.clone();
+    let job_id = job.id;
     let forwarder = thread::spawn(move || {
         let mut question = None;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
                 if let Ok(text) = serde_json::from_str::<String>(encoded) {
                     question = Some(text);
+                }
+            }
+            // Milestones are recorded as they happen, so a notification does not wait for the run.
+            if let Some(encoded) = line.strip_prefix(MILESTONE_MARKER) {
+                if let Ok(text) = serde_json::from_str::<String>(encoded) {
+                    if let Err(error) = milestones.record_milestone(job_id, &text) {
+                        eprintln!("Recording milestone for job {job_id}: {error:?}");
+                    }
                 }
             }
             eprintln!("{line}");
@@ -250,7 +260,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         }
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            let (mut state, mut detail) = dispatch(&worker, &job, publish);
+            let (mut state, mut detail) = dispatch(&worker, queue, &job, publish);
             let mut pull_number = None;
             if state == State::Done {
                 match pull_request_for(&job) {

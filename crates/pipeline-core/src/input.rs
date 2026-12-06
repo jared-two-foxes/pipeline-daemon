@@ -12,6 +12,8 @@ use std::{fs, io::Read, path::{Path, PathBuf}};
 pub const NEEDS_INPUT_EXIT: i32 = 75;
 /// Stderr line prefix carrying the JSON-encoded question to the daemon.
 pub const NEEDS_INPUT_MARKER: &str = "needs-input: ";
+/// Stderr line prefix carrying a JSON-encoded progress milestone, such as "design ready".
+pub const MILESTONE_MARKER: &str = "milestone: ";
 /// Environment variable the daemon uses to pass an operator's answer to the supervisor.
 pub const ANSWER_ENV: &str = "TICKET_WORKER_ANSWER";
 /// Environment variable carrying pending review feedback for a revision run.

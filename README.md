@@ -138,7 +138,10 @@ an optional `"source"` field. Jobs saved before sources existed are `linear`.
 ### Slack notifications
 
 Set `PIPELINE_SLACK_WEBHOOK_URL` to an incoming webhook URL (https only) to receive a
-Slack message when a job needs an answer, is blocked, opens a PR, or finishes. The
+Slack message when a job needs an answer, is blocked, opens a PR, or completes. Progress
+milestones are also sent: the design is ready (the design skill finished and implementation
+is next), and the implementation is verified before publication. Ticket completion is
+sent when the job is done, which is after its PR is merged. The
 daemon records each event in the queue and keeps it until Slack accepts it. A failed
 send is retried with backoff up to five minutes apart, so a Slack outage delays
 messages instead of losing them. Without the variable, events are dropped and nothing

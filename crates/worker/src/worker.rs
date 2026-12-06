@@ -1,5 +1,8 @@
 use crate::{capture, git, Checked, Job};
-use pipeline_core::{input::{read_input_request, NeedsInput}, process::run};
+use pipeline_core::{
+    input::{read_input_request, NeedsInput, MILESTONE_MARKER},
+    process::run,
+};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{fs, path::Path, process::Command};
@@ -29,6 +32,14 @@ fn read_feature(checkout: &Path, ticket: &str) -> Result<Option<Feature>> {
             .current_dir(checkout),
     )?;
     Ok(serde_json::from_str(&summary)?)
+}
+
+/// Reports a milestone to the daemon through stderr. The daemon records it as it arrives.
+fn milestone(text: &str) {
+    eprintln!(
+        "{MILESTONE_MARKER}{}",
+        serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+    );
 }
 
 /// Text the supervisor staged for this attempt, such as an operator answer or review feedback.
@@ -152,6 +163,9 @@ pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
             &notes,
         )?;
         feature = read_feature(&checkout, &job.ticket)?;
+        if feature.as_ref().is_some_and(|state| state.workflow.phase == "implement") {
+            milestone(&format!("Design ready for {}; implementing next.", job.ticket));
+        }
     }
     let feature = feature.filter(|state| {
         state.branch == job.branch
@@ -187,6 +201,7 @@ pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
             ])
             .current_dir(&checkout),
     )?)?;
+    milestone(&format!("Implementation verified for {}.", job.ticket));
     let reference = format!("refs/heads/{}", job.branch);
     let pending = work.join("checked.bundle.tmp");
     run(git(&checkout)

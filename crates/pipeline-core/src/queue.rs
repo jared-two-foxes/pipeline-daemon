@@ -85,6 +85,8 @@ pub enum EventKind {
     PullRequestOpened,
     /// The job is finished.
     Finished,
+    /// Progress within a run, such as the design being ready.
+    Milestone,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,6 +210,7 @@ impl From<&Job> for JobStatus {
     }
 }
 
+#[derive(Clone)]
 pub struct Queue {
     directory: PathBuf,
 }
@@ -495,6 +498,16 @@ impl Queue {
         })
     }
 
+    /// Records a progress milestone for a running job. Text is clipped to keep messages short.
+    pub fn record_milestone(&self, id: u64, text: &str) -> Result<()> {
+        self.access(true, |jobs| {
+            ensure!(jobs.jobs.iter().any(|job| job.id == id), "Job is missing from the queue");
+            let clipped: String = text.trim().chars().take(300).collect();
+            emit(jobs, id, EventKind::Milestone, clipped);
+            Ok(())
+        })
+    }
+
     /// Finishes a job whose pull request was merged or closed.
     pub fn complete_review(&self, id: u64, detail: String) -> Result<()> {
         self.access(true, |jobs| {
@@ -657,5 +670,23 @@ mod source_tests {
             "state":"queued","attempts":0,"detail":null}"#;
         let job: Job = serde_json::from_str(saved).unwrap();
         assert_eq!(job.source, "linear");
+    }
+}
+
+#[cfg(test)]
+mod milestone_tests {
+    use super::*;
+
+    #[test]
+    fn milestones_are_queued_as_events_for_the_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue { directory: directory.path().to_path_buf() };
+        queue.submit("owner/repo", "main", "linear", "SA-1").unwrap();
+        queue.record_milestone(1, "Design ready for SA-1; implementing next.").unwrap();
+        let events = queue.due_events(u64::MAX).unwrap();
+        let milestone = events.iter().find(|event| event.kind == EventKind::Milestone).unwrap();
+        assert_eq!(milestone.job_id, 1);
+        assert_eq!(milestone.detail, "Design ready for SA-1; implementing next.");
+        assert!(queue.record_milestone(99, "missing").is_err());
     }
 }
