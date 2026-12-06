@@ -1,0 +1,11 @@
+[package]
+name = "pipeline-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+pipeline-core = { path = "../pipeline-core" }
+serde_json = "1"

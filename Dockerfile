@@ -1,8 +1,8 @@
 FROM rust:1-bookworm AS tools
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN cargo build --locked --release \
+COPY crates ./crates
+RUN cargo build --locked --release -p linear-ticket-worker \
  && cargo install --locked --git https://github.com/jared-two-foxes/conductor.git \
  && cargo install --locked --git https://github.com/jared-two-foxes/executor.git \
  && cargo install --locked --git https://github.com/jared-two-foxes/review.git review-cli

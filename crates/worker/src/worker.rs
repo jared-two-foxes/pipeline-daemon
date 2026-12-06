@@ -1,4 +1,5 @@
-use crate::{capture, git, read_input_request, run, Checked, Job, NeedsInput};
+use crate::{capture, git, Checked, Job};
+use pipeline_core::{input::{read_input_request, NeedsInput}, process::run};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{fs, path::Path, process::Command};
