@@ -8,7 +8,7 @@ Use a Linux host with Rust, Git, Docker and GNU `timeout`. Run from the root of 
 
 ```sh
 docker build -t linear-ticket-worker .
-cargo run --locked -- run OWNER/REPO main SA-123 PROVIDER/MODEL
+cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123 PROVIDER/MODEL
 ```
 
 Export a read-only `LINEAR_API_KEY` and the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
@@ -18,7 +18,7 @@ Export a read-only `LINEAR_API_KEY` and the keys for the selected Pi and indepen
 ```sh
 export IMPLEMENTATION_MODEL='PI-PROVIDER/IMPLEMENTATION-MODEL'
 export REVIEW_MODEL='REVIEW-PROVIDER/REVIEW-MODEL'
-cargo run --locked -- run OWNER/REPO main SA-123
+cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123
 ```
 
 `IMPLEMENTATION_MODEL` selects the Pi model for `feature-delivery`. The optional positional Pi model selects the design model and is also the implementation fallback when the environment variable is unset. When only the environment variable is supplied, both phases use it.
@@ -47,8 +47,15 @@ Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for
 ## Run the queue on a dedicated server
 
 Build with Rust 1.89 or newer and configure Docker, the worker image,
-credentials, and model settings as above. The same Rust executable runs
-the queue and the ticket worker.
+credentials, and model settings as above. The repository is a Cargo workspace
+with three binaries that share the `pipeline-core` library:
+
+- `linear-ticket-worker`: the ticket supervisor and the in-container worker.
+- `pipeline-daemon`: the queue runner and the operator CLI.
+- `pipeline-api`: the REST API. It reads and writes the queue and never runs jobs.
+
+The daemon starts `linear-ticket-worker` from the same directory. Set
+`LINEAR_TICKET_WORKER` to use a different path.
 
 ```sh
 cargo build --locked --release
@@ -56,9 +63,9 @@ export PIPELINE_DAEMON_STATE=/var/lib/pipeline-daemon/queue
 export TICKET_WORKER_STATE=/var/lib/pipeline-daemon/jobs
 export IMPLEMENTATION_MODEL='PI-PROVIDER/IMPLEMENTATION-MODEL'
 
-target/release/linear-ticket-worker daemon submit OWNER/REPO main SA-123
-target/release/linear-ticket-worker daemon status
-target/release/linear-ticket-worker daemon run
+target/release/pipeline-daemon submit OWNER/REPO main SA-123
+target/release/pipeline-daemon status
+target/release/pipeline-daemon run
 ```
 
 Give the service account exclusive write access to both state directories
@@ -70,10 +77,10 @@ supervisor exits successfully. Daemon dispatch omits `--publish`.
 
 When the model needs a human decision, the worker stops with exit status 75
 and the job enters `awaiting_input`. The daemon logs the question, stores it in
-`daemon status JOB_ID`, and continues with the next queued job. Answer it with:
+`pipeline-daemon status JOB_ID`, and continues with the next queued job. Answer it with:
 
 ```sh
-target/release/linear-ticket-worker daemon answer JOB_ID 'Use the release branch.'
+target/release/pipeline-daemon answer JOB_ID 'Use the release branch.'
 ```
 
 The answer requeues the job and is included in the prompt for every later attempt
@@ -87,9 +94,9 @@ stop dispatch and drain the current job when sent to the daemon process.
 Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for
 the worker and its cleanup. A failed or interrupted job is blocked. Inspect
 the logs, checkout, and Docker state before running
-`linear-ticket-worker daemon requeue JOB_ID`.
+`pipeline-daemon requeue JOB_ID`.
 
-`daemon run --once` processes at most one queued job. Set
+`pipeline-daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
 Submit jobs explicitly through the CLI or the submission API. Linear polling
 and webhooks are future work.
@@ -104,7 +111,7 @@ directory and Git. The worker credentials stay in the daemon's environment.
 export PIPELINE_DAEMON_STATE=/var/lib/pipeline-daemon/queue
 export PIPELINE_API_TARGETS='OWNER/REPO@main,OWNER/OTHER@release'
 # Provide PIPELINE_API_TOKEN through your service manager or secret store.
-target/release/linear-ticket-worker daemon serve
+target/release/pipeline-api
 ```
 
 Generate a dedicated random bearer token, for example with
@@ -125,7 +132,7 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs \
 
 A successful request returns HTTP 202 with the persistent job ID and
 `"state":"queued"`. HTTP 409 means an unfinished job already exists for the
-same repository and ticket. Use `daemon status JOB_ID` on the server to check
+same repository and ticket. Use `pipeline-daemon status JOB_ID` on the server to check
 progress. HTTP submission uses the same queue and processing order as the CLI.
 
 Check queue status over the same API with the same bearer token. Both routes
@@ -159,4 +166,4 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs/124/answer \
   --data '{"answer":"Use the release branch."}'
 ```
 
-The CLI command `daemon answer JOB_ID TEXT` does the same thing on the server.
+The CLI command `pipeline-daemon answer JOB_ID TEXT` does the same thing on the server.

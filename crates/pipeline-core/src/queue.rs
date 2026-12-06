@@ -1,0 +1,350 @@
+//! The persistent job queue. The daemon, the REST API, and the CLI all share this state through
+//! `PIPELINE_DAEMON_STATE/queue.json`, guarded by a file lock.
+
+use crate::validate::{validate_base, validate_inputs};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+};
+use tempfile::NamedTempFile;
+
+const MAX_ANSWER_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Queued,
+    Running,
+    /// The model asked for a human decision. The daemon keeps going and waits for an answer.
+    AwaitingInput,
+    Blocked,
+    Done,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub repository: String,
+    pub base: String,
+    pub ticket: String,
+    pub state: State,
+    pub attempts: u64,
+    pub detail: Option<String>,
+    /// Operator answer to the most recent question, passed to every later attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Jobs {
+    last_id: u64,
+    jobs: Vec<Job>,
+}
+
+#[derive(Debug)]
+pub enum SubmitError {
+    Invalid(anyhow::Error),
+    Duplicate,
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(f, "{error}"),
+            Self::Duplicate => f.write_str("An unfinished job already exists for this repository and ticket"),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+#[derive(Debug)]
+pub enum AnswerError {
+    Invalid(String),
+    NotFound,
+    NotAwaiting,
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::NotFound => f.write_str("No job has that ID"),
+            Self::NotAwaiting => f.write_str("Only a job awaiting input can be answered"),
+        }
+    }
+}
+
+impl std::error::Error for AnswerError {}
+
+/// Read-only job view for the status API. It omits the operator's answer text.
+#[derive(Debug, Serialize)]
+pub struct JobStatus {
+    pub id: u64,
+    pub repository: String,
+    pub base: String,
+    pub ticket: String,
+    pub state: State,
+    pub attempts: u64,
+    pub detail: Option<String>,
+}
+
+impl From<&Job> for JobStatus {
+    fn from(job: &Job) -> Self {
+        Self {
+            id: job.id,
+            repository: job.repository.clone(),
+            base: job.base.clone(),
+            ticket: job.ticket.clone(),
+            state: job.state,
+            attempts: job.attempts,
+            detail: job.detail.clone(),
+        }
+    }
+}
+
+pub struct Queue {
+    directory: PathBuf,
+}
+
+impl Queue {
+    /// Opens the queue named by `PIPELINE_DAEMON_STATE`, creating it if needed.
+    pub fn from_env() -> Result<Self> {
+        let directory = PathBuf::from(env::var_os("PIPELINE_DAEMON_STATE")
+            .filter(|value| !value.is_empty())
+            .context("Set PIPELINE_DAEMON_STATE to the queue state directory")?);
+        fs::create_dir_all(&directory)?;
+        Ok(Self { directory: directory.canonicalize()? })
+    }
+
+    fn lock(&self, name: &str) -> Result<File> {
+        let path = self.directory.join(name);
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("Opening {}", path.display()))
+    }
+
+    fn access<T>(&self, write: bool, operation: impl FnOnce(&mut Jobs) -> Result<T>) -> Result<T> {
+        // Use a separate, stable inode for the lock. The state file is replaced on each write.
+        let lock = self.lock("queue.lock")?;
+        lock.lock().context("Locking queue state")?;
+        let path = self.directory.join("queue.json");
+        let mut state = match File::open(&path) {
+            Ok(file) => serde_json::from_reader(file).context("Reading queue state")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Jobs::default(),
+            Err(error) => return Err(error).context("Opening queue state"),
+        };
+        let result = operation(&mut state)?;
+        if write {
+            let mut file = NamedTempFile::new_in(&self.directory)?;
+            serde_json::to_writer(&mut file, &state)?;
+            file.write_all(b"\n")?;
+            file.as_file().sync_all()?;
+            file.persist(path).context("Replacing queue state")?;
+            File::open(&self.directory)?.sync_all()?;
+        }
+        Ok(result)
+    }
+
+    /// Takes the exclusive daemon lock. Hold the returned file for the daemon's lifetime.
+    pub fn acquire_daemon_lock(&self) -> Result<File> {
+        let runner = self.lock("daemon.lock")?;
+        match runner.try_lock() {
+            Ok(()) => Ok(runner),
+            Err(TryLockError::WouldBlock) => bail!("A daemon is already running for this queue"),
+            Err(TryLockError::Error(error)) => Err(error).context("Locking daemon"),
+        }
+    }
+
+    pub fn submit(&self, repository: &str, base: &str, ticket: &str) -> Result<u64> {
+        validate_inputs(repository, ticket).map_err(SubmitError::Invalid)?;
+        validate_base(base).map_err(SubmitError::Invalid)?;
+        self.access(true, |state| {
+            if state.jobs.iter().any(|job| job.state != State::Done
+                && job.repository.eq_ignore_ascii_case(repository)
+                && job.ticket == ticket)
+            {
+                return Err(SubmitError::Duplicate.into());
+            }
+            let id = state.last_id.checked_add(1).context("Job ID exhausted")?;
+            state.last_id = id;
+            state.jobs.push(Job {
+                id,
+                repository: repository.into(),
+                base: base.into(),
+                ticket: ticket.into(),
+                state: State::Queued,
+                attempts: 0,
+                detail: None,
+                answer: None,
+            });
+            Ok(id)
+        })
+    }
+
+    /// Returns all jobs in queue order, or only the job with `id`. Includes answer text.
+    pub fn jobs(&self, id: Option<u64>) -> Result<Vec<Job>> {
+        self.access(false, |state| {
+            Ok(state.jobs.iter()
+                .filter(|job| id.is_none_or(|id| job.id == id))
+                .cloned()
+                .collect())
+        })
+    }
+
+    /// Returns status views without answer text, for remote clients.
+    pub fn statuses(&self, id: Option<u64>) -> Result<Vec<JobStatus>> {
+        Ok(self.jobs(id)?.iter().map(JobStatus::from).collect())
+    }
+
+    pub fn answer(&self, id: u64, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(AnswerError::Invalid("Answer must not be empty".into()).into());
+        }
+        if text.len() > MAX_ANSWER_BYTES {
+            return Err(AnswerError::Invalid(format!("Answer exceeds {MAX_ANSWER_BYTES} bytes")).into());
+        }
+        self.access(true, |state| {
+            let job = state.jobs.iter_mut()
+                .find(|job| job.id == id)
+                .ok_or(AnswerError::NotFound)?;
+            if job.state != State::AwaitingInput {
+                return Err(AnswerError::NotAwaiting.into());
+            }
+            job.answer = Some(text.to_owned());
+            job.state = State::Queued;
+            job.detail = None;
+            Ok(())
+        })
+    }
+
+    /// Requeues a blocked job after an operator has inspected it.
+    pub fn requeue(&self, id: u64) -> Result<()> {
+        self.access(true, |state| {
+            let job = state.jobs.iter_mut()
+                .find(|job| job.id == id && job.state == State::Blocked)
+                .context("Requeue requires a blocked job ID")?;
+            job.state = State::Queued;
+            job.detail = None;
+            Ok(())
+        })
+    }
+
+    /// Marks jobs left running by a previous daemon as blocked, because their outcome is unknown.
+    pub fn recover_interrupted(&self) -> Result<()> {
+        self.access(true, |state| {
+            for job in state.jobs.iter_mut().filter(|job| job.state == State::Running) {
+                job.state = State::Blocked;
+                job.detail = Some("Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing.".into());
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves the next queued job to running and returns it, or `None` when idle.
+    pub fn claim(&self) -> Result<Option<Job>> {
+        // Avoid rewriting the queue while idle. Only the daemon may claim jobs.
+        if !self.access(false, |state| Ok(state.jobs.iter().any(|job| job.state == State::Queued)))? {
+            return Ok(None);
+        }
+        self.access(true, |state| {
+            let Some(job) = state.jobs.iter_mut().find(|job| job.state == State::Queued) else {
+                return Ok(None);
+            };
+            job.state = State::Running;
+            job.attempts += 1;
+            Ok(Some(job.clone()))
+        })
+    }
+
+    /// Records the result of a dispatched job. The job must still be running.
+    pub fn record_outcome(&self, id: u64, state: State, detail: String) -> Result<()> {
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+                .context("Running job is missing from the queue")?;
+            ensure!(entry.state == State::Running, "Job is no longer running");
+            entry.state = state;
+            entry.detail = Some(detail);
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue_with(state: State, answer: Option<&str>) -> (tempfile::TempDir, Queue) {
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue { directory: directory.path().to_path_buf() };
+        let job = Job {
+            id: 1,
+            repository: "owner/repo".into(),
+            base: "main".into(),
+            ticket: "SA-1".into(),
+            state,
+            attempts: 1,
+            detail: Some("Which branch?".into()),
+            answer: answer.map(str::to_owned),
+        };
+        let jobs = Jobs { last_id: 1, jobs: vec![job] };
+        fs::write(directory.path().join("queue.json"), serde_json::to_vec(&jobs).unwrap()).unwrap();
+        (directory, queue)
+    }
+
+    fn stored(queue: &Queue) -> Job {
+        queue.jobs(Some(1)).unwrap().remove(0)
+    }
+
+    #[test]
+    fn answer_requeues_a_job_awaiting_input() {
+        let (_directory, queue) = queue_with(State::AwaitingInput, None);
+        queue.answer(1, "  Use release  ").unwrap();
+        let job = stored(&queue);
+        assert!(job.state == State::Queued);
+        assert_eq!(job.answer.as_deref(), Some("Use release"));
+        assert!(job.detail.is_none());
+    }
+
+    #[test]
+    fn answer_rejects_other_states_and_empty_text() {
+        let (_directory, queue) = queue_with(State::Blocked, None);
+        assert!(queue.answer(1, "text").is_err());
+        let (_directory, queue) = queue_with(State::AwaitingInput, None);
+        assert!(queue.answer(1, "   ").is_err());
+        assert!(queue.answer(2, "text").is_err());
+        assert!(stored(&queue).state == State::AwaitingInput);
+    }
+
+    #[test]
+    fn queue_file_without_answer_still_loads() {
+        let (_directory, queue) = queue_with(State::Queued, None);
+        let text = fs::read_to_string(queue.directory.join("queue.json")).unwrap();
+        assert!(!text.contains("answer"));
+        assert!(stored(&queue).answer.is_none());
+    }
+
+    #[test]
+    fn status_view_omits_answer_text() {
+        let (_directory, queue) = queue_with(State::Queued, Some("secret answer"));
+        let view = serde_json::to_string(&queue.statuses(None).unwrap()).unwrap();
+        assert!(!view.contains("secret answer"));
+    }
+
+    #[test]
+    fn record_outcome_requires_a_running_job() {
+        let (_directory, queue) = queue_with(State::Queued, None);
+        assert!(queue.record_outcome(1, State::Done, "ok".into()).is_err());
+    }
+}

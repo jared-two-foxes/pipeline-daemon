@@ -1,4 +1,10 @@
-use crate::daemon::{AnswerError, Queue, SubmitError};
+//! REST API for submitting tickets, reading queue status, and answering questions.
+//! It only reads and writes the shared queue. The daemon runs the jobs.
+
+use pipeline_core::{
+    queue::{AnswerError, Queue, SubmitError},
+    validate::{validate_base, validate_repository},
+};
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
@@ -54,8 +60,8 @@ impl Server {
             .map(|entry| {
                 let (repository, base) = entry.trim().split_once('@')
                     .context("Expected OWNER/REPO@BASE in PIPELINE_API_TARGETS")?;
-                crate::supervisor::validate_repository(repository)?;
-                crate::supervisor::validate_base(base)?;
+                validate_repository(repository)?;
+                validate_base(base)?;
                 Ok(Target { repository: repository.into(), base: base.into() })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -222,7 +228,11 @@ async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response
     }
 }
 
-pub fn serve() -> Result<()> {
+fn main() -> Result<()> {
+    serve()
+}
+
+fn serve() -> Result<()> {
     let address: SocketAddr = env::var("PIPELINE_API_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()

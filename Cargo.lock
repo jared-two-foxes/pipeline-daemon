@@ -227,13 +227,10 @@ name = "linear-ticket-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
- "libc",
+ "pipeline-core",
  "serde",
  "serde_json",
- "subtle",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -288,6 +285,39 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pipeline-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "pipeline-core",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+]
+
+[[package]]
+name = "pipeline-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "pipeline-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pipeline-core",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"
