@@ -1,6 +1,8 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
 use anyhow::{bail, ensure, Context, Result};
+mod github;
+
 use pipeline_core::{
     input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER},
     queue::{Job, Queue, State},
@@ -13,7 +15,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -93,6 +95,34 @@ fn dispatch(worker: &Path, job: &Job) -> (State, String) {
     }
 }
 
+/// The pull request for a ticket job's branch, if one exists.
+fn pull_request_for(job: &Job) -> Result<Option<u64>> {
+    let branch = format!("ticket-worker/{}", job.ticket.to_ascii_lowercase());
+    github::find_pull_request(&job.repository, &job.base, &branch)
+}
+
+/// Checks each awaiting-review job once. A merged or closed pull request finishes its job.
+fn poll_reviews(queue: &Queue) -> Result<()> {
+    for job in queue.review_jobs()? {
+        let Some(number) = job.pull_number else { continue };
+        match github::pull_request(&job.repository, number) {
+            Ok(pull) if pull.merged() => {
+                if let Err(error) = queue.complete_review(job.id, format!("PR #{number} merged")) {
+                    eprintln!("Job {}: {error:#}", job.id);
+                }
+            }
+            Ok(pull) if pull.state == "closed" => {
+                if let Err(error) = queue.complete_review(job.id, format!("PR #{number} closed without merge")) {
+                    eprintln!("Job {}: {error:#}", job.id);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("Job {}: checking PR #{number} failed: {error:#}", job.id),
+        }
+    }
+    Ok(())
+}
+
 fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     // Keep the lock file open for the whole run so a second daemon cannot start.
     let _lock = queue.acquire_daemon_lock()?;
@@ -102,15 +132,41 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         Err(error) => return Err(error).context("Reading PIPELINE_DAEMON_POLL_MS"),
     };
     ensure!((1..=60_000).contains(&poll_ms), "Polling interval must be 1–60000 ms");
+    let review_ms: u64 = match env::var("PIPELINE_REVIEW_POLL_MS") {
+        Ok(value) => value.parse()?,
+        Err(env::VarError::NotPresent) => 60_000,
+        Err(error) => return Err(error).context("Reading PIPELINE_REVIEW_POLL_MS"),
+    };
+    ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
     let worker = worker_binary();
     install_signal_handlers()?;
     queue.recover_interrupted()?;
+    // Poll reviews on the first pass, then at most once per review interval.
+    let mut last_review: Option<Instant> = None;
 
     while !STOP.load(Ordering::Relaxed) {
+        if last_review.is_none_or(|at| at.elapsed() >= Duration::from_millis(review_ms)) {
+            if let Err(error) = poll_reviews(queue) {
+                eprintln!("Checking reviews failed: {error:#}");
+            }
+            last_review = Some(Instant::now());
+        }
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            let (state, detail) = dispatch(&worker, &job);
-            queue.record_outcome(job.id, state, detail.clone())?;
+            let (mut state, mut detail) = dispatch(&worker, &job);
+            let mut pull_number = None;
+            if state == State::Done {
+                match pull_request_for(&job) {
+                    Ok(Some(number)) => {
+                        state = State::AwaitingReview;
+                        detail = format!("PR #{number} open");
+                        pull_number = Some(number);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Job {}: looking up the pull request failed: {error:#}", job.id),
+                }
+            }
+            queue.record_outcome(job.id, state, detail.clone(), pull_number)?;
             if state == State::AwaitingInput {
                 eprintln!("Job {} is awaiting input: {detail}", job.id);
                 eprintln!("Answer with: pipeline-daemon answer {} TEXT", job.id);

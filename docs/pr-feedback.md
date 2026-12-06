@@ -1,6 +1,6 @@
 # PR feedback loop
 
-Status: design, approved decisions recorded. No implementation yet.
+Status: design approved. Phase 1 is implemented. Phases 2 to 4 are not.
 
 ## Goal
 
@@ -105,8 +105,9 @@ one already built.
 
 ## Phases
 
-1. Queue schema: `kind`, new states, revision counter, last-seen review ID. Read-only
-   polling for PR state and merge. Done when merge and close finish jobs.
+1. **Done.** Queue schema: `kind`, `awaiting_review`, revision counter, last-seen review ID.
+   The daemon finds a ticket's PR after a successful run and polls it for merge or close
+   (`PIPELINE_REVIEW_POLL_MS`, default 60 s). `revising` is added with phase 3.
 2. Enable publication for queued ticket jobs. Done when a ticket run yields a draft PR.
 3. Review polling and revision jobs, with the round limit and the fast-forward check.
 4. Documentation and operator commands: `pipeline-daemon reviews JOB_ID`.

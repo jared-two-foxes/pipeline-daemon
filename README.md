@@ -96,6 +96,12 @@ the worker and its cleanup. A failed or interrupted job is blocked. Inspect
 the logs, checkout, and Docker state before running
 `pipeline-daemon requeue JOB_ID`.
 
+After a ticket run succeeds, the daemon looks for a pull request from
+`ticket-worker/<ticket>` into the base branch. If one exists, the job waits in
+`awaiting_review` and finishes when the PR is merged or closed without merge.
+The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
+default) using the host's `gh` login.
+
 `pipeline-daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
 Submit jobs explicitly through the CLI or the submission API. Linear polling
