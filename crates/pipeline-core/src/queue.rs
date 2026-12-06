@@ -65,10 +65,68 @@ pub struct Job {
     pub review_feedback: Option<String>,
 }
 
+/// Something an operator may need to know about. Events form an outbox: they are kept
+/// until a sink delivers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// The model needs an answer.
+    NeedsInput,
+    /// The job failed and needs an operator to inspect it.
+    Blocked,
+    /// A draft PR is open for the ticket.
+    PullRequestOpened,
+    /// The job is finished.
+    Finished,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub id: u64,
+    pub job_id: u64,
+    pub kind: EventKind,
+    pub ticket: String,
+    pub repository: String,
+    pub pull_number: Option<u64>,
+    pub detail: String,
+    /// Failed delivery attempts, used for backoff.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Unix seconds before which delivery is not retried.
+    #[serde(default)]
+    pub next_attempt: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Jobs {
     last_id: u64,
     jobs: Vec<Job>,
+    #[serde(default)]
+    last_event_id: u64,
+    #[serde(default)]
+    events: Vec<Event>,
+}
+
+/// Queues an event for a job. Callers hold the queue lock, and they only emit for jobs that exist.
+fn emit(jobs: &mut Jobs, job_id: u64, kind: EventKind, detail: String) {
+    let Some((ticket, repository, pull_number)) = jobs.jobs.iter()
+        .find(|job| job.id == job_id)
+        .map(|job| (job.ticket.clone(), job.repository.clone(), job.pull_number))
+    else {
+        return;
+    };
+    jobs.last_event_id += 1;
+    jobs.events.push(Event {
+        id: jobs.last_event_id,
+        job_id,
+        kind,
+        ticket,
+        repository,
+        pull_number,
+        detail,
+        attempts: 0,
+        next_attempt: 0,
+    });
 }
 
 #[derive(Debug)]
@@ -284,9 +342,16 @@ impl Queue {
     /// Marks jobs left running by a previous daemon as blocked, because their outcome is unknown.
     pub fn recover_interrupted(&self) -> Result<()> {
         self.access(true, |state| {
+            let interrupted: Vec<u64> = state.jobs.iter()
+                .filter(|job| job.state == State::Running)
+                .map(|job| job.id)
+                .collect();
             for job in state.jobs.iter_mut().filter(|job| job.state == State::Running) {
                 job.state = State::Blocked;
                 job.detail = Some("Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing.".into());
+            }
+            for id in interrupted {
+                emit(state, id, EventKind::Blocked, "Daemon interrupted during dispatch.".into());
             }
             Ok(())
         })
@@ -324,6 +389,52 @@ impl Queue {
                 entry.review_feedback = None;
                 entry.kind = JobKind::Ticket;
             }
+            let event_detail = entry.detail.clone().unwrap_or_default();
+            let kind = match state {
+                State::AwaitingInput => Some(EventKind::NeedsInput),
+                State::Blocked => Some(EventKind::Blocked),
+                State::AwaitingReview if pull_number.is_some() => Some(EventKind::PullRequestOpened),
+                State::Done => Some(EventKind::Finished),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                emit(jobs, id, kind, event_detail);
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns events whose delivery is due at `now` (Unix seconds).
+    pub fn due_events(&self, now: u64) -> Result<Vec<Event>> {
+        self.access(false, |jobs| {
+            Ok(jobs.events.iter().filter(|event| event.next_attempt <= now).cloned().collect())
+        })
+    }
+
+    /// Removes an event after its delivery succeeded.
+    pub fn mark_delivered(&self, id: u64) -> Result<()> {
+        self.access(true, |jobs| {
+            jobs.events.retain(|event| event.id != id);
+            Ok(())
+        })
+    }
+
+    /// Schedules a retry with exponential backoff, capped at five minutes.
+    pub fn mark_failed(&self, id: u64, now: u64) -> Result<()> {
+        self.access(true, |jobs| {
+            if let Some(event) = jobs.events.iter_mut().find(|event| event.id == id) {
+                event.attempts = event.attempts.saturating_add(1);
+                let delay = (5u64 << event.attempts.min(6)).min(300);
+                event.next_attempt = now + delay;
+            }
+            Ok(())
+        })
+    }
+
+    /// Drops every pending event. Used when no notification sink is configured.
+    pub fn discard_events(&self) -> Result<()> {
+        self.access(true, |jobs| {
+            jobs.events.clear();
             Ok(())
         })
     }
@@ -352,7 +463,8 @@ impl Queue {
                 Some(earlier) => format!("{earlier}\n\n{text}"),
                 None => text,
             };
-            if entry.revisions >= limit {
+            let limit_reached = entry.revisions >= limit;
+            if limit_reached {
                 entry.state = State::AwaitingInput;
                 entry.detail = Some(format!(
                     "Review round limit of {limit} reached. Answer to start another revision. Pending review feedback:\n\n{pending}"
@@ -364,6 +476,10 @@ impl Queue {
                 entry.detail = None;
             }
             entry.review_feedback = Some(pending);
+            if limit_reached {
+                let detail = entry.detail.clone().unwrap_or_default();
+                emit(jobs, id, EventKind::NeedsInput, detail);
+            }
             Ok(())
         })
     }
@@ -375,7 +491,8 @@ impl Queue {
                 .context("Job is missing from the queue")?;
             ensure!(entry.state == State::AwaitingReview, "Job is not awaiting review");
             entry.state = State::Done;
-            entry.detail = Some(detail);
+            entry.detail = Some(detail.clone());
+            emit(jobs, id, EventKind::Finished, detail);
             Ok(())
         })
     }
@@ -403,7 +520,7 @@ mod tests {
             handled_reviews: Vec::new(),
             review_feedback: None,
         };
-        let jobs = Jobs { last_id: 1, jobs: vec![job] };
+        let jobs = Jobs { last_id: 1, jobs: vec![job], ..Jobs::default() };
         fs::write(directory.path().join("queue.json"), serde_json::to_vec(&jobs).unwrap()).unwrap();
         (directory, queue)
     }
@@ -445,6 +562,42 @@ mod tests {
         let (_directory, queue) = queue_with(State::Queued, Some("secret answer"));
         let view = serde_json::to_string(&queue.statuses(None).unwrap()).unwrap();
         assert!(!view.contains("secret answer"));
+    }
+
+    #[test]
+    fn blocked_outcome_queues_a_notification() {
+        let (_directory, queue) = queue_with(State::Running, None);
+        queue.record_outcome(1, State::Blocked, "exit status: 1".into(), None).unwrap();
+        let events = queue.due_events(u64::MAX).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Blocked);
+        assert_eq!(events[0].ticket, "SA-1");
+        assert_eq!(events[0].detail, "exit status: 1");
+    }
+
+    #[test]
+    fn delivered_events_are_removed_and_failures_back_off() {
+        let (_directory, queue) = queue_with(State::Running, None);
+        queue.record_outcome(1, State::AwaitingInput, "Which branch?".into(), None).unwrap();
+        let event = queue.due_events(u64::MAX).unwrap().remove(0);
+        assert_eq!(event.kind, EventKind::NeedsInput);
+
+        queue.mark_failed(event.id, 100).unwrap();
+        assert!(queue.due_events(100).unwrap().is_empty(), "retry must wait");
+        assert_eq!(queue.due_events(100 + 10).unwrap().len(), 1);
+
+        queue.mark_delivered(event.id).unwrap();
+        assert!(queue.due_events(u64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn round_limit_wait_queues_a_request_for_input() {
+        let (_directory, queue) = queue_with(State::AwaitingReview, None);
+        queue.apply_feedback(1, &["review:1".into()], Some("Rename it".into()), 0).unwrap();
+        let events = queue.due_events(u64::MAX).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::NeedsInput);
+        assert!(events[0].detail.contains("Rename it"));
     }
 
     #[test]
