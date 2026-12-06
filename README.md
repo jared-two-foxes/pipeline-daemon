@@ -1,6 +1,6 @@
-# Linear ticket worker
+# Pipeline worker
 
-A standalone Rust prototype that runs one Linear ticket through Pi in Docker. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from a pinned delivery-pipeline revision. A small Node adapter calls delivery-pipeline's existing evidence verifier.
+A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from a pluggable source: Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from a pinned delivery-pipeline revision. A small Node adapter calls delivery-pipeline's existing evidence verifier.
 
 ## Try one ticket
 
@@ -11,7 +11,7 @@ docker build -t linear-ticket-worker .
 cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123 PROVIDER/MODEL
 ```
 
-Export a read-only `LINEAR_API_KEY` and the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
+For Linear work, export a read-only `LINEAR_API_KEY`. Export the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
 
 ### Choose the models
 
@@ -38,7 +38,7 @@ Use a small ticket with clear acceptance criteria and a target repository you tr
 
 ## Inspect and retry
 
-The default job directory is `.ticket-worker/OWNER/REPO/LINEAR-ID/`. It contains the dedicated checkout and, on a passed run, `result.json` and `checked.bundle`. Use `TICKET_WORKER_STATE` to choose a different root. The default worker timeout is one hour. Set `TICKET_WORKER_TIMEOUT` in seconds to override it.
+The default job directory is `.ticket-worker/OWNER/REPO/REFERENCE/`. It contains the dedicated checkout and, on a passed run, `result.json` and `checked.bundle`. Use `TICKET_WORKER_STATE` to choose a different root. The default worker timeout is one hour. Set `TICKET_WORKER_TIMEOUT` in seconds to override it.
 
 Repeat the same command to resume from persisted Scaffold state or to reuse a current passing result. Stop and inspect a blocked run before changing scope or baseline. If cleanup cannot confirm the container has stopped, it keeps the lock and any recorded `cid`. Before removing the lock, verify in Docker that no worker is still using the checkout. If the container ID is unavailable, inspect containers for the job directory bind mount. A failed invocation may retain an older bundle for inspection. Use the exit status and the current `result.json` to identify a successful run.
 
@@ -123,6 +123,18 @@ ignored, with the reason.
 Submit jobs explicitly through the CLI or the submission API. Linear polling
 and webhooks are future work.
 
+### Work sources
+
+Each job names a source. `linear` (the default) takes an issue ID such as `SA-123`,
+and the design skill reads the issue through the Linear integration. `text` takes a
+reference such as `cache-spec` and reads `PIPELINE_TEXT_SOURCE_DIR/cache-spec.md`, a
+regular file of at most 64 KiB. The supervisor passes that text to the worker as
+requirements data. Text references may not look like Linear IDs, because the two
+sources share branch and directory names.
+
+CLI: `pipeline-daemon submit OWNER/REPO BASE REFERENCE --source text`. The API accepts
+an optional `"source"` field. Jobs saved before sources existed are `linear`.
+
 ### Slack notifications
 
 Set `PIPELINE_SLACK_WEBHOOK_URL` to an incoming webhook URL (https only) to receive a
@@ -161,7 +173,7 @@ forward the Authorization header and apply its connection and rate limits.
 curl --fail-with-body https://pipeline.example.com/v1/jobs \
   -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
   -H 'Content-Type: application/json' \
-  --data '{"repository":"OWNER/REPO","base":"main","ticket":"SA-124"}'
+  --data '{"repository":"OWNER/REPO","base":"main","ticket":"SA-124","source":"linear"}'
 ```
 
 A successful request returns HTTP 202 with the persistent job ID and
@@ -181,7 +193,7 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs/124 \
 
 `GET /v1/jobs` returns `{"jobs": [...]}` in queue order. `GET /v1/jobs/{id}`
 returns one job, or HTTP 404 if it does not exist. Each job includes `id`,
-`repository`, `base`, `ticket`, `state`, `attempts`, and `detail`. A job in
+`repository`, `base`, `ticket`, `source`, `state`, `attempts`, and `detail`. A job in
 `awaiting_input` has the model's question in `detail`.
 
 Answer a question with `POST /v1/jobs/{id}/answer`. The body is a JSON object
