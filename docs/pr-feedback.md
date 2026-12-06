@@ -1,6 +1,6 @@
 # PR feedback loop
 
-Status: design approved. Phases 1 and 2 are implemented. Phases 3 and 4 are not.
+Status: design approved. Phases 1 to 3 are implemented. Phase 4 is not.
 
 ## Goal
 
@@ -110,7 +110,16 @@ one already built.
    (`PIPELINE_REVIEW_POLL_MS`, default 60 s). `revising` is added with phase 3.
 2. **Done.** Daemon dispatch publishes a draft PR for each successful ticket run
    (`--publish`). `PIPELINE_PUBLISH=0` turns this off.
-3. Review polling and revision jobs, with the round limit and the fast-forward check.
+3. **Done.** Review polling and revision runs, with the round limit and the
+   fast-forward check. Implementation differences from the design above:
+   - A revision is a state change on the same job (`queued` with `kind: revision`),
+     not a second job. This keeps one unfinished job per ticket. No `revising` state is
+     needed, so the state list above is unchanged apart from `awaiting_review`.
+   - Handled items are tracked by key (`review:ID`, `comment:ID`) in `handled_reviews`,
+     not by a single last-seen ID. Review and comment IDs come from different sequences.
+   - Only changes requested in a review and inline review comments start a revision.
+     Conversation comments on the PR are ignored.
+   - An operator answer resets the round counter.
 4. Documentation and operator commands: `pipeline-daemon reviews JOB_ID`.
 
 ## Open questions

@@ -54,12 +54,15 @@ pub struct Job {
     /// Pull request for this ticket, polled until it is merged or closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_number: Option<u64>,
-    /// Revision jobs already started for this job's pull request.
+    /// Revision rounds started since the last operator answer.
     #[serde(default)]
     pub revisions: u64,
-    /// Newest review already handled, so each review is processed once.
+    /// Review items already handled, as `review:ID` or `comment:ID`, so each is processed once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handled_reviews: Vec<String>,
+    /// Review feedback waiting for the next worker run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_review_id: Option<u64>,
+    pub review_feedback: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -117,6 +120,7 @@ pub struct JobStatus {
     pub detail: Option<String>,
     pub pull_number: Option<u64>,
     pub revisions: u64,
+    pub revision_pending: bool,
 }
 
 impl From<&Job> for JobStatus {
@@ -132,6 +136,7 @@ impl From<&Job> for JobStatus {
             detail: job.detail.clone(),
             pull_number: job.pull_number,
             revisions: job.revisions,
+            revision_pending: job.review_feedback.is_some(),
         }
     }
 }
@@ -218,7 +223,8 @@ impl Queue {
                 kind: JobKind::Ticket,
                 pull_number: None,
                 revisions: 0,
-                last_review_id: None,
+                handled_reviews: Vec::new(),
+                review_feedback: None,
             });
             Ok(id)
         })
@@ -257,6 +263,8 @@ impl Queue {
             job.answer = Some(text.to_owned());
             job.state = State::Queued;
             job.detail = None;
+            // An answer is an operator decision, so it starts a fresh round budget.
+            job.revisions = 0;
             Ok(())
         })
     }
@@ -311,6 +319,11 @@ impl Queue {
             if let Some(number) = pull_number {
                 entry.pull_number = Some(number);
             }
+            // Feedback is delivered once the run succeeds and the job waits for review again.
+            if matches!(state, State::AwaitingReview | State::Done) {
+                entry.review_feedback = None;
+                entry.kind = JobKind::Ticket;
+            }
             Ok(())
         })
     }
@@ -318,6 +331,41 @@ impl Queue {
     /// Returns jobs waiting for their pull request to be merged or closed.
     pub fn review_jobs(&self) -> Result<Vec<Job>> {
         Ok(self.jobs(None)?.into_iter().filter(|job| job.state == State::AwaitingReview).collect())
+    }
+
+    /// Records review items as handled. When `feedback` is set, the job is queued for a
+    /// revision run, or waits for an operator once `limit` revision rounds have run.
+    pub fn apply_feedback(&self, id: u64, handled: &[String], feedback: Option<String>, limit: u64) -> Result<()> {
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+                .context("Job is missing from the queue")?;
+            ensure!(entry.state == State::AwaitingReview, "Job is not awaiting review");
+            for key in handled {
+                if !entry.handled_reviews.contains(key) {
+                    entry.handled_reviews.push(key.clone());
+                }
+            }
+            let Some(text) = feedback else {
+                return Ok(());
+            };
+            let pending = match entry.review_feedback.take() {
+                Some(earlier) => format!("{earlier}\n\n{text}"),
+                None => text,
+            };
+            if entry.revisions >= limit {
+                entry.state = State::AwaitingInput;
+                entry.detail = Some(format!(
+                    "Review round limit of {limit} reached. Answer to start another revision. Pending review feedback:\n\n{pending}"
+                ));
+            } else {
+                entry.state = State::Queued;
+                entry.kind = JobKind::Revision;
+                entry.revisions += 1;
+                entry.detail = None;
+            }
+            entry.review_feedback = Some(pending);
+            Ok(())
+        })
     }
 
     /// Finishes a job whose pull request was merged or closed.
@@ -352,7 +400,8 @@ mod tests {
             kind: JobKind::Ticket,
             pull_number: None,
             revisions: 0,
-            last_review_id: None,
+            handled_reviews: Vec::new(),
+            review_feedback: None,
         };
         let jobs = Jobs { last_id: 1, jobs: vec![job] };
         fs::write(directory.path().join("queue.json"), serde_json::to_vec(&jobs).unwrap()).unwrap();

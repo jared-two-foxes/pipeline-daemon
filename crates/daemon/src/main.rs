@@ -4,10 +4,11 @@ use anyhow::{bail, ensure, Context, Result};
 mod github;
 
 use pipeline_core::{
-    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER},
+    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
     queue::{Job, Queue, State},
 };
 use std::{
+    collections::HashMap,
     env,
     io::{BufRead, BufReader},
     os::unix::process::CommandExt,
@@ -68,6 +69,9 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     if let Some(answer) = &job.answer {
         command.env(ANSWER_ENV, answer);
     }
+    if let Some(feedback) = &job.review_feedback {
+        command.env(REVIEW_ENV, feedback);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
@@ -117,26 +121,88 @@ fn pull_request_for(job: &Job) -> Result<Option<u64>> {
     github::find_pull_request(&job.repository, &job.base, &branch)
 }
 
+/// Largest feedback text handed to a revision run.
+const MAX_FEEDBACK_CHARS: usize = 16 * 1024;
+
 /// Checks each awaiting-review job once. A merged or closed pull request finishes its job.
-fn poll_reviews(queue: &Queue) -> Result<()> {
-    for job in queue.review_jobs()? {
-        let Some(number) = job.pull_number else { continue };
-        match github::pull_request(&job.repository, number) {
-            Ok(pull) if pull.merged() => {
-                if let Err(error) = queue.complete_review(job.id, format!("PR #{number} merged")) {
-                    eprintln!("Job {}: {error:#}", job.id);
-                }
-            }
-            Ok(pull) if pull.state == "closed" => {
-                if let Err(error) = queue.complete_review(job.id, format!("PR #{number} closed without merge")) {
-                    eprintln!("Job {}: {error:#}", job.id);
-                }
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!("Job {}: checking PR #{number} failed: {error:#}", job.id),
+/// New change requests from users with write access start a revision, up to `limit` rounds.
+fn poll_reviews(queue: &Queue, limit: u64) -> Result<()> {
+    let jobs = queue.review_jobs()?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let me = github::current_login()?;
+    let mut write_access: HashMap<String, bool> = HashMap::new();
+    for job in jobs {
+        if let Err(error) = review_job(queue, &job, limit, &me, &mut write_access) {
+            eprintln!("Job {}: checking the pull request failed: {error:#}", job.id);
         }
     }
     Ok(())
+}
+
+fn review_job(
+    queue: &Queue,
+    job: &Job,
+    limit: u64,
+    me: &str,
+    write_access: &mut HashMap<String, bool>,
+) -> Result<()> {
+    let Some(number) = job.pull_number else { return Ok(()) };
+    let pull = github::pull_request(&job.repository, number)?;
+    if pull.merged() {
+        return queue.complete_review(job.id, format!("PR #{number} merged"));
+    }
+    if pull.state == "closed" {
+        return queue.complete_review(job.id, format!("PR #{number} closed without merge"));
+    }
+
+    let mut handled = Vec::new();
+    let mut requests = Vec::new();
+    for item in github::feedback(&job.repository, number)? {
+        if job.handled_reviews.contains(&item.key) || handled.contains(&item.key) {
+            continue;
+        }
+        handled.push(item.key.clone());
+        // The daemon's own comments and items that request nothing never start a revision.
+        let Some(text) = item.text.as_deref() else { continue };
+        if item.author == me {
+            continue;
+        }
+        let allowed = match write_access.get(&item.author) {
+            Some(allowed) => *allowed,
+            None => {
+                let allowed = github::has_write_access(&job.repository, &item.author)?;
+                write_access.insert(item.author.clone(), allowed);
+                allowed
+            }
+        };
+        if allowed {
+            requests.push(format!("From @{} ({}):\n{text}", item.author, item.at));
+        }
+    }
+    let feedback = (!requests.is_empty()).then(|| truncate_chars(&requests.join("\n\n"), MAX_FEEDBACK_CHARS));
+    queue.apply_feedback(job.id, &handled, feedback, limit)
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(limit).collect();
+    cut.push_str("\n\n[Feedback truncated]");
+    cut
+}
+
+/// Maximum revision rounds per job before an operator must answer. `PIPELINE_REVISION_LIMIT`.
+fn revision_limit() -> Result<u64> {
+    let limit: u64 = match env::var("PIPELINE_REVISION_LIMIT") {
+        Ok(value) => value.parse().context("PIPELINE_REVISION_LIMIT must be a whole number")?,
+        Err(env::VarError::NotPresent) => 3,
+        Err(error) => return Err(error).context("Reading PIPELINE_REVISION_LIMIT"),
+    };
+    ensure!(limit <= 20, "PIPELINE_REVISION_LIMIT must be 0–20");
+    Ok(limit)
 }
 
 fn run_loop(queue: &Queue, once: bool) -> Result<()> {
@@ -155,6 +221,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     };
     ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
     let publish = publish_enabled()?;
+    let limit = revision_limit()?;
     if publish {
         eprintln!("Publishing draft PRs for successful ticket runs (set PIPELINE_PUBLISH=0 to disable)");
     }
@@ -166,7 +233,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
 
     while !STOP.load(Ordering::Relaxed) {
         if last_review.is_none_or(|at| at.elapsed() >= Duration::from_millis(review_ms)) {
-            if let Err(error) = poll_reviews(queue) {
+            if let Err(error) = poll_reviews(queue, limit) {
                 eprintln!("Checking reviews failed: {error:#}");
             }
             last_review = Some(Instant::now());

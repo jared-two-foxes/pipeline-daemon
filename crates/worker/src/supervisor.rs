@@ -1,7 +1,7 @@
 use crate::{capture, git, sha, Checked, Job};
 use anyhow::{bail, ensure, Context, Result};
 use pipeline_core::{
-    input::{clear_input_request, read_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT},
+    input::{clear_input_request, read_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
     process::run,
     validate::{validate_base, validate_inputs},
 };
@@ -135,6 +135,19 @@ pub fn execute(
         },
     }
     clear_input_request(&work.join("repo"))?;
+    // Stage pending review feedback. A revision first brings the checkout up to the PR branch.
+    let review_file = work.join("review-feedback.md");
+    match env::var(REVIEW_ENV) {
+        Ok(feedback) => {
+            fs::write(&review_file, feedback)?;
+            sync_pull_request_branch(&work.join("repo"), &job.branch)?;
+        }
+        Err(_) => match fs::remove_file(&review_file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Removing stale review feedback"),
+        },
+    }
     let cid = lock_path.join("cid");
     let mut command = Command::new("timeout");
     command
@@ -288,14 +301,41 @@ fn check_bundle(
     Ok(())
 }
 
+/// Brings the checkout up to the PR branch without losing commits. The remote may hold
+/// reviewer commits, so the checkout only fast-forwards. Divergence blocks the run.
+fn sync_pull_request_branch(checkout: &Path, branch: &str) -> Result<()> {
+    run(git(checkout).args(["fetch", "--no-tags", "origin", branch]))?;
+    let remote = capture(git(checkout).args(["rev-parse", "FETCH_HEAD"]))?;
+    let local = capture(git(checkout).args(["rev-parse", "HEAD"]))?;
+    if remote == local || is_ancestor(checkout, &remote, &local)? {
+        // The checkout already contains the remote branch.
+        return Ok(());
+    }
+    if is_ancestor(checkout, &local, &remote)? {
+        return run(git(checkout).args(["merge", "--ff-only", "FETCH_HEAD"]));
+    }
+    bail!("The pull request branch diverged from the last checked commit. Inspect it, then requeue the job.")
+}
+
+fn is_ancestor(directory: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    Ok(git(directory)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .context("Starting git merge-base")?
+        .success())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PullRequest {
     url: String,
     head_ref_oid: String,
     is_cross_repository: bool,
+    state: String,
 }
 
+/// Publishes the checked commit. A new commit only moves the remote branch forward, so
+/// reviewer commits are never overwritten.
 fn publish_draft(
     directory: &Path,
     job: &Job,
@@ -315,17 +355,21 @@ fn publish_draft(
         "--state",
         "all",
         "--json",
-        "url,headRefOid,isCrossRepository",
+        "url,headRefOid,isCrossRepository,state",
     ]))?;
     let prs: Vec<PullRequest> = serde_json::from_str(&raw)?;
     let existing: Vec<_> = prs.iter().filter(|pr| !pr.is_cross_repository).collect();
-    match existing.as_slice() {
-        [pr] if pr.head_ref_oid == checked.head => {
+    if let [pr] = existing.as_slice() {
+        if pr.head_ref_oid == checked.head {
             println!("{}", pr.url);
             return Ok(());
         }
-        [] => {}
-        _ => bail!("An existing PR uses this branch at a different head or has ambiguous history"),
+        ensure!(
+            pr.state == "OPEN",
+            "The pull request for this branch is closed. Reopen it or start a new ticket run."
+        );
+    } else {
+        ensure!(existing.is_empty(), "An existing PR uses this branch with ambiguous history");
     }
     let published = capture(git(directory).args(["ls-remote", "--refs", remote, reference]))?;
     if published.is_empty() {
@@ -336,10 +380,16 @@ fn publish_draft(
             &format!("{}:{reference}", checked.head),
         ]))?;
     } else {
-        ensure!(
-            published == format!("{}\t{reference}", checked.head),
-            "Remote branch is at a different commit"
-        );
+        let remote_head = published.split('\t').next().unwrap_or_default();
+        if remote_head != checked.head {
+            run(git(directory).args(["merge-base", "--is-ancestor", remote_head, &checked.head]))
+                .context("The remote branch has commits this run does not include")?;
+            run(git(directory).args(["push", remote, &format!("{}:{reference}", checked.head)]))?;
+        }
+    }
+    if let [pr] = existing.as_slice() {
+        println!("{}", pr.url);
+        return Ok(());
     }
     run(Command::new("gh").args([
         "pr",
@@ -359,4 +409,73 @@ fn publish_draft(
             job.ticket, checked.status, checked.head
         ),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(directory: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(directory: &Path, name: &str) -> String {
+        fs::write(directory.join(name), name).unwrap();
+        git_in(directory, &["add", name]);
+        git_in(directory, &["commit", "-q", "-m", name]);
+        git_in(directory, &["rev-parse", "HEAD"])
+    }
+
+    /// Returns (origin, checkout, other): the checkout tracks the PR branch on origin, and
+    /// `other` simulates a reviewer's clone.
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        let checkout = root.path().join("checkout");
+        let other = root.path().join("other");
+        git_in(root.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git_in(root.path(), &["clone", "-q", origin.to_str().unwrap(), checkout.to_str().unwrap()]);
+        commit(&checkout, "base");
+        git_in(&checkout, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        git_in(&checkout, &["switch", "-q", "-c", "feature"]);
+        commit(&checkout, "bot-1");
+        git_in(&checkout, &["push", "-q", "origin", "feature"]);
+        git_in(root.path(), &["clone", "-q", "--branch", "feature", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        // Returning the tempdir keeps the repositories alive for the test.
+        (root, checkout, other)
+    }
+
+    #[test]
+    fn sync_fast_forwards_to_a_reviewer_commit() {
+        let (_root, checkout, other) = setup();
+        let reviewer = commit(&other, "reviewer-1");
+        git_in(&other, &["push", "-q", "origin", "feature"]);
+        sync_pull_request_branch(&checkout, "feature").unwrap();
+        assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), reviewer);
+    }
+
+    #[test]
+    fn sync_leaves_a_checkout_that_is_ahead_alone() {
+        let (_root, checkout, _other) = setup();
+        let local = commit(&checkout, "bot-2");
+        sync_pull_request_branch(&checkout, "feature").unwrap();
+        assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), local);
+    }
+
+    #[test]
+    fn sync_blocks_a_diverged_branch() {
+        let (_root, checkout, other) = setup();
+        commit(&checkout, "bot-2");
+        commit(&other, "reviewer-1");
+        git_in(&other, &["push", "-q", "origin", "feature"]);
+        let error = sync_pull_request_branch(&checkout, "feature").unwrap_err();
+        assert!(error.to_string().contains("diverged"));
+    }
 }

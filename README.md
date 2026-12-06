@@ -104,6 +104,15 @@ After a ticket run succeeds, the daemon looks for a pull request from
 The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
 default) using the host's `gh` login.
 
+Review feedback starts a revision. Only changes requested in a review, and inline
+review comments, from users with write access start one. The daemon's own
+comments are ignored. The revision run pushes a fast-forward commit to the PR
+branch and returns the job to `awaiting_review`. Reviewers may push commits too.
+If the branch has diverged from the last checked commit, the job blocks. Each job
+gets `PIPELINE_REVISION_LIMIT` revision rounds (default 3, up to 20). After that,
+the job waits in `awaiting_input` with the pending feedback. An operator answer
+starts a fresh round budget.
+
 `pipeline-daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
 Submit jobs explicitly through the CLI or the submission API. Linear polling
