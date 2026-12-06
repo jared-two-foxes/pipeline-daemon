@@ -113,6 +113,11 @@ gets `PIPELINE_REVISION_LIMIT` revision rounds (default 3, up to 20). After that
 the job waits in `awaiting_input` with the pending feedback. An operator answer
 starts a fresh round budget.
 
+To see how a job's PR feedback is being handled, run
+`pipeline-daemon reviews JOB_ID`. It shows the round count, the pending feedback,
+and each review or comment on the PR with its status: `pending`, `handled`, or
+ignored, with the reason.
+
 `pipeline-daemon run --once` processes at most one queued job. Set
 `PIPELINE_DAEMON_POLL_MS` to change the idle poll interval (2,000 ms by default).
 Submit jobs explicitly through the CLI or the submission API. Linear polling

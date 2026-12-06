@@ -276,6 +276,44 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     Ok(())
 }
 
+/// Shows how a job's pull request feedback is being handled, so an operator can see why a
+/// comment did or did not start a revision.
+fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
+    let job = queue.jobs(Some(id))?.into_iter().next().context("No job has that ID")?;
+    let number = job.pull_number.context("This job has no pull request")?;
+    let state = serde_json::to_value(job.state)?;
+    println!("Job {id} ({}) PR #{number}: {}", job.ticket, state.as_str().unwrap_or_default());
+    println!("Revision rounds: {} of {}", job.revisions, revision_limit()?);
+    match &job.review_feedback {
+        Some(feedback) => println!("Pending feedback:\n{feedback}"),
+        None => println!("Pending feedback: none"),
+    }
+    let me = github::current_login()?;
+    let mut write_access: HashMap<String, bool> = HashMap::new();
+    println!("Pull request items:");
+    for item in github::feedback(&job.repository, number)? {
+        let status = if job.handled_reviews.contains(&item.key) {
+            "handled"
+        } else if item.author == me {
+            "ignored (daemon's own comment)"
+        } else if item.text.is_none() {
+            "ignored (requests no change)"
+        } else {
+            let allowed = match write_access.get(&item.author) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed = github::has_write_access(&job.repository, &item.author)?;
+                    write_access.insert(item.author.clone(), allowed);
+                    allowed
+                }
+            };
+            if allowed { "pending" } else { "ignored (no write access)" }
+        };
+        println!("  {} @{} {}: {status}", item.key, item.author, item.at);
+    }
+    Ok(())
+}
+
 fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let queue = Queue::from_env()?;
@@ -293,9 +331,10 @@ fn run_cli() -> Result<()> {
             println!("Job {id} requeued with the answer");
         }
         [action, id] if action == "requeue" => queue.requeue(id.parse()?)?,
+        [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE LINEAR-ID | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 # PR feedback loop
 
-Status: design approved. Phases 1 to 3 are implemented. Phase 4 is not.
+Status: implemented in phases 1 to 4.
 
 ## Goal
 
@@ -120,7 +120,9 @@ one already built.
    - Only changes requested in a review and inline review comments start a revision.
      Conversation comments on the PR are ignored.
    - An operator answer resets the round counter.
-4. Documentation and operator commands: `pipeline-daemon reviews JOB_ID`.
+4. **Done.** Operator command `pipeline-daemon reviews JOB_ID`, which shows the round
+   count, the pending feedback, and each PR item with its status. The README describes
+   the flow and the settings.
 
 ## Open questions
 
