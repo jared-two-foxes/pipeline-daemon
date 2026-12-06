@@ -73,16 +73,22 @@ fn stage(path: &Path, text: Option<&str>) -> Result<()> {
     }
 }
 
+/// The unit of work a supervisor run is for.
+pub struct Unit<'a> {
+    pub repository: &'a str,
+    pub base: &'a str,
+    pub source: &'a str,
+    pub ticket: &'a str,
+}
+
 pub fn execute(
-    repository: &str,
-    base: &str,
-    source: &str,
-    ticket: &str,
+    unit: Unit<'_>,
     design_model: &str,
     implementation_model: &str,
     review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
+    let Unit { repository, base, source, ticket } = unit;
     validate_inputs(repository, source, ticket)?;
     validate_base(base)?;
     let work_source = pipeline_core::source::lookup(source)?;

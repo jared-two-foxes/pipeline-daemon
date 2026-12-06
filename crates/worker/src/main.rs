@@ -97,10 +97,12 @@ fn run_cli() -> Result<()> {
                 .context("Set IMPLEMENTATION_MODEL or supply a positional Pi model")?;
             let review = model_env("REVIEW_MODEL")?;
             supervisor::execute(
-                repository,
-                base,
-                source,
-                ticket,
+                supervisor::Unit {
+                    repository,
+                    base,
+                    source,
+                    ticket,
+                },
                 model.unwrap_or(&implementation),
                 &implementation,
                 review.as_deref(),
