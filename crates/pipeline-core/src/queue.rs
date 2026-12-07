@@ -1,6 +1,7 @@
 //! The persistent job queue. The daemon, the REST API, and the CLI all share this state through
 //! `PIPELINE_DAEMON_STATE/queue.json`, guarded by a file lock.
 
+use crate::feedback::{render, FeedbackItem, MAX_FEEDBACK_BYTES};
 use crate::validate::{validate_base, validate_inputs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -63,9 +64,12 @@ pub struct Job {
     /// Review items already handled, as `review:ID` or `comment:ID`, so each is processed once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handled_reviews: Vec<String>,
-    /// Review feedback waiting for the next worker run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_feedback: Option<String>,
+    /// Feedback waiting for the next worker run, from every source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feedback: Vec<FeedbackItem>,
+    /// Feedback saved by earlier versions as one text block. Moved into `feedback` on load.
+    #[serde(default, rename = "review_feedback", skip_serializing_if = "Option::is_none")]
+    pub legacy_feedback: Option<String>,
 }
 
 fn default_source() -> String {
@@ -203,7 +207,7 @@ impl From<&Job> for JobStatus {
             detail: job.detail.clone(),
             pull_number: job.pull_number,
             revisions: job.revisions,
-            revision_pending: job.review_feedback.is_some(),
+            revision_pending: !job.feedback.is_empty(),
         }
     }
 }
@@ -211,6 +215,85 @@ impl From<&Job> for JobStatus {
 pub struct Queue {
     directory: PathBuf,
 }
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// Starts a revision run for a job with pending feedback, or hands the feedback to an operator
+/// once `limit` revision rounds have run.
+fn queue_revision(jobs: &mut Jobs, id: u64, limit: u64) -> Result<()> {
+    let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+        .context("Job is missing from the queue")?;
+    let pending = render(&entry.feedback);
+    let limit_reached = entry.revisions >= limit;
+    if limit_reached {
+        entry.state = State::AwaitingInput;
+        entry.detail = Some(format!(
+            "Review round limit of {limit} reached. Answer to start another revision. Pending review feedback:\n\n{pending}"
+        ));
+    } else {
+        entry.state = State::Queued;
+        entry.kind = JobKind::Revision;
+        entry.revisions += 1;
+        entry.detail = None;
+    }
+    if limit_reached {
+        let detail = entry.detail.clone().unwrap_or_default();
+        emit(jobs, id, EventKind::NeedsInput, detail);
+    }
+    Ok(())
+}
+
+/// Moves feedback saved as one text block by earlier versions into the inbox.
+fn migrate_legacy_feedback(jobs: &mut Jobs) {
+    for job in &mut jobs.jobs {
+        if let Some(text) = job.legacy_feedback.take() {
+            job.feedback.insert(0, FeedbackItem {
+                key: "legacy".into(),
+                source: "github".into(),
+                author: "unknown".into(),
+                at: "earlier".into(),
+                text,
+            });
+        }
+    }
+}
+
+/// The largest number of revision rounds per job before an operator must answer.
+/// Set with `PIPELINE_REVISION_LIMIT`, between 0 and 20.
+pub fn revision_limit() -> Result<u64> {
+    let limit: u64 = match env::var("PIPELINE_REVISION_LIMIT") {
+        Ok(value) => value.parse().context("PIPELINE_REVISION_LIMIT must be a whole number")?,
+        Err(env::VarError::NotPresent) => 3,
+        Err(error) => return Err(error).context("Reading PIPELINE_REVISION_LIMIT"),
+    };
+    ensure!(limit <= 20, "PIPELINE_REVISION_LIMIT must be 0–20");
+    Ok(limit)
+}
+
+/// Why direct feedback was refused.
+#[derive(Debug)]
+pub enum FeedbackError {
+    Invalid(String),
+    NotFound,
+    NotAwaitingReview,
+}
+
+impl std::fmt::Display for FeedbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::NotFound => f.write_str("No job has that ID"),
+            Self::NotAwaitingReview => f.write_str("Feedback is accepted while a pull request is open"),
+        }
+    }
+}
+
+impl std::error::Error for FeedbackError {}
 
 impl Queue {
     /// Opens the queue named by `PIPELINE_DAEMON_STATE`, creating it if needed.
@@ -244,6 +327,7 @@ impl Queue {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Jobs::default(),
             Err(error) => return Err(error).context("Opening queue state"),
         };
+        migrate_legacy_feedback(&mut state);
         let result = operation(&mut state)?;
         if write {
             let mut file = NamedTempFile::new_in(&self.directory)?;
@@ -293,7 +377,8 @@ impl Queue {
                 pull_number: None,
                 revisions: 0,
                 handled_reviews: Vec::new(),
-                review_feedback: None,
+                feedback: Vec::new(),
+                legacy_feedback: None,
             });
             Ok(id)
         })
@@ -397,7 +482,7 @@ impl Queue {
             }
             // Feedback is delivered once the run succeeds and the job waits for review again.
             if matches!(state, State::AwaitingReview | State::Done) {
-                entry.review_feedback = None;
+                entry.feedback.clear();
                 entry.kind = JobKind::Ticket;
             }
             let event_detail = entry.detail.clone().unwrap_or_default();
@@ -455,9 +540,9 @@ impl Queue {
         Ok(self.jobs(None)?.into_iter().filter(|job| job.state == State::AwaitingReview).collect())
     }
 
-    /// Records review items as handled. When `feedback` is set, the job is queued for a
-    /// revision run, or waits for an operator once `limit` revision rounds have run.
-    pub fn apply_feedback(&self, id: u64, handled: &[String], feedback: Option<String>, limit: u64) -> Result<()> {
+    /// Records polled items as handled, and adds the new ones to the inbox. New items queue a
+    /// revision run, or wait for an operator once `limit` revision rounds have run.
+    pub fn apply_feedback(&self, id: u64, handled: &[String], items: Vec<FeedbackItem>, limit: u64) -> Result<()> {
         self.access(true, |jobs| {
             let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
                 .context("Job is missing from the queue")?;
@@ -467,31 +552,39 @@ impl Queue {
                     entry.handled_reviews.push(key.clone());
                 }
             }
-            let Some(text) = feedback else {
+            if items.is_empty() {
                 return Ok(());
-            };
-            let pending = match entry.review_feedback.take() {
-                Some(earlier) => format!("{earlier}\n\n{text}"),
-                None => text,
-            };
-            let limit_reached = entry.revisions >= limit;
-            if limit_reached {
-                entry.state = State::AwaitingInput;
-                entry.detail = Some(format!(
-                    "Review round limit of {limit} reached. Answer to start another revision. Pending review feedback:\n\n{pending}"
-                ));
-            } else {
-                entry.state = State::Queued;
-                entry.kind = JobKind::Revision;
-                entry.revisions += 1;
-                entry.detail = None;
             }
-            entry.review_feedback = Some(pending);
-            if limit_reached {
-                let detail = entry.detail.clone().unwrap_or_default();
-                emit(jobs, id, EventKind::NeedsInput, detail);
+            entry.feedback.extend(items);
+            queue_revision(jobs, id, limit)
+        })
+    }
+
+    /// Adds operator feedback to a job whose pull request is open. A revision run is queued
+    /// under the same limit as review comments.
+    pub fn submit_feedback(&self, id: u64, text: &str, limit: u64) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(FeedbackError::Invalid("Feedback must not be empty".into()).into());
+        }
+        if text.len() > MAX_FEEDBACK_BYTES {
+            return Err(FeedbackError::Invalid(format!("Feedback exceeds {MAX_FEEDBACK_BYTES} bytes")).into());
+        }
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
+                .ok_or(FeedbackError::NotFound)?;
+            if entry.state != State::AwaitingReview {
+                return Err(FeedbackError::NotAwaitingReview.into());
             }
-            Ok(())
+            let received = unix_now();
+            entry.feedback.push(FeedbackItem {
+                key: format!("direct:{received}:{}", entry.feedback.len()),
+                source: "direct".into(),
+                author: "operator".into(),
+                at: received.to_string(),
+                text: text.to_owned(),
+            });
+            queue_revision(jobs, id, limit)
         })
     }
 
@@ -530,7 +623,8 @@ mod tests {
             pull_number: None,
             revisions: 0,
             handled_reviews: Vec::new(),
-            review_feedback: None,
+            feedback: Vec::new(),
+                legacy_feedback: None,
         };
         let jobs = Jobs { last_id: 1, jobs: vec![job], ..Jobs::default() };
         fs::write(directory.path().join("queue.json"), serde_json::to_vec(&jobs).unwrap()).unwrap();
@@ -605,7 +699,14 @@ mod tests {
     #[test]
     fn round_limit_wait_queues_a_request_for_input() {
         let (_directory, queue) = queue_with(State::AwaitingReview, None);
-        queue.apply_feedback(1, &["review:1".into()], Some("Rename it".into()), 0).unwrap();
+        let item = FeedbackItem {
+            key: "github:review:1".into(),
+            source: "github".into(),
+            author: "reviewer".into(),
+            at: "now".into(),
+            text: "Rename it".into(),
+        };
+        queue.apply_feedback(1, &["github:review:1".into()], vec![item], 0).unwrap();
         let events = queue.due_events(u64::MAX).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::NeedsInput);
@@ -657,5 +758,74 @@ mod source_tests {
             "state":"queued","attempts":0,"detail":null}"#;
         let job: Job = serde_json::from_str(saved).unwrap();
         assert_eq!(job.source, "linear");
+    }
+}
+
+
+#[cfg(test)]
+mod feedback_inbox_tests {
+    use super::*;
+
+    fn queue_with(state: State) -> (tempfile::TempDir, Queue) {
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue { directory: directory.path().to_path_buf() };
+        queue.submit("owner/repo", "main", "linear", "SA-1").unwrap();
+        queue.access(true, |jobs| {
+            jobs.jobs[0].state = state;
+            Ok(())
+        }).unwrap();
+        (directory, queue)
+    }
+
+    #[test]
+    fn direct_feedback_queues_a_revision_while_a_pull_request_is_open() {
+        let (_directory, queue) = queue_with(State::AwaitingReview);
+        queue.submit_feedback(1, "  Use a cache  ", 3).unwrap();
+        let job = queue.jobs(Some(1)).unwrap().remove(0);
+        assert_eq!(job.state, State::Queued);
+        assert_eq!(job.kind, JobKind::Revision);
+        assert_eq!(job.feedback.len(), 1);
+        assert_eq!(job.feedback[0].source, "direct");
+        assert_eq!(job.feedback[0].text, "Use a cache");
+    }
+
+    #[test]
+    fn direct_feedback_is_refused_while_a_run_is_active() {
+        let (_directory, queue) = queue_with(State::Running);
+        let error = queue.submit_feedback(1, "Too early", 3).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(FeedbackError::NotAwaitingReview)));
+        assert!(queue.jobs(Some(1)).unwrap()[0].feedback.is_empty());
+    }
+
+    #[test]
+    fn direct_feedback_rejects_empty_and_oversized_text() {
+        let (_directory, queue) = queue_with(State::AwaitingReview);
+        assert!(queue.submit_feedback(1, "   ", 3).is_err());
+        let oversized = "x".repeat(MAX_FEEDBACK_BYTES + 1);
+        assert!(queue.submit_feedback(1, &oversized, 3).is_err());
+        assert!(queue.jobs(Some(1)).unwrap()[0].feedback.is_empty());
+    }
+
+    #[test]
+    fn direct_feedback_at_the_limit_waits_for_an_operator() {
+        let (_directory, queue) = queue_with(State::AwaitingReview);
+        queue.submit_feedback(1, "One more round", 0).unwrap();
+        let job = queue.jobs(Some(1)).unwrap().remove(0);
+        assert_eq!(job.state, State::AwaitingInput);
+        assert!(job.detail.unwrap().contains("One more round"));
+    }
+
+    #[test]
+    fn feedback_saved_before_the_inbox_is_migrated_on_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = r#"{"last_id":1,"jobs":[{"id":1,"repository":"owner/repo","base":"main",
+            "ticket":"SA-1","source":"linear","state":"awaiting_review","attempts":1,
+            "detail":null,"review_feedback":"From a: fix it"}],"last_event_id":0,"events":[]}"#;
+        std::fs::write(directory.path().join("queue.json"), saved).unwrap();
+        let queue = Queue { directory: directory.path().to_path_buf() };
+        let job = queue.jobs(Some(1)).unwrap().remove(0);
+        assert_eq!(job.feedback.len(), 1);
+        assert_eq!(job.feedback[0].text, "From a: fix it");
+        assert_eq!(job.feedback[0].source, "github");
     }
 }
