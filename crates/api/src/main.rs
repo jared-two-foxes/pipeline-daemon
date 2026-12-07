@@ -2,13 +2,13 @@
 //! It only reads and writes the shared queue. The daemon runs the jobs.
 
 use pipeline_core::{
-    queue::{revision_limit, AnswerError, FeedbackError, Queue, SubmitError},
+    queue::{revision_limit, AnswerError, FeedbackError, Queue, RequeueError, State as JobState, SubmitError},
     validate::{validate_base, validate_repository},
 };
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -103,6 +103,73 @@ struct FeedbackSubmission {
 #[derive(Deserialize)]
 struct AnswerSubmission {
     answer: String,
+}
+
+async fn requeue_job(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.requeue(id)).await {
+        Ok(Ok(())) => Json(json!({ "id": id, "state": "queued" })).into_response(),
+        Ok(Err(error)) => match error.downcast_ref::<RequeueError>() {
+            Some(RequeueError::NotFound) => response(StatusCode::NOT_FOUND, "No job has that ID"),
+            Some(RequeueError::NotBlocked) => response(StatusCode::CONFLICT, "Only a blocked job can be requeued"),
+            None => {
+                eprintln!("Requeue failed: {error:?}");
+                response(StatusCode::INTERNAL_SERVER_ERROR, "Could not requeue the job")
+            }
+        },
+        Err(error) => {
+            eprintln!("Requeue task failed: {error:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not requeue the job")
+        }
+    }
+}
+
+async fn job_feedback(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.feedback_status(id)).await {
+        Ok(Ok(Some((pending, handled)))) => Json(json!({ "pending": pending, "handled": handled })).into_response(),
+        Ok(Ok(None)) => response(StatusCode::NOT_FOUND, "No job has that ID"),
+        other => {
+            eprintln!("Feedback status failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the feedback")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EventCursor {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// Events after a cursor. The response's `next` is the cursor for the following page.
+async fn list_events(
+    State(server): State<Arc<Server>>,
+    Query(cursor): Query<EventCursor>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    let after = cursor.after.unwrap_or(0);
+    let limit = cursor.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return response(StatusCode::BAD_REQUEST, "limit must be 1–500");
+    }
+    match tokio::task::spawn_blocking(move || server.queue.events_after(after, limit)).await {
+        Ok(Ok(events)) => {
+            let next = events.last().map_or(after, |event| event.id);
+            Json(json!({ "events": events, "next": next })).into_response()
+        }
+        other => {
+            eprintln!("Event feed failed: {other:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read events")
+        }
+    }
 }
 
 async fn feedback_job(
@@ -206,17 +273,35 @@ fn unauthorized() -> Response {
     reply
 }
 
-async fn list_jobs(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct JobFilter {
+    state: Option<String>,
+}
+
+async fn list_jobs(
+    State(server): State<Arc<Server>>,
+    Query(filter): Query<JobFilter>,
+    headers: HeaderMap,
+) -> Response {
     if !is_authorized(&server, &headers) {
         return unauthorized();
     }
-    match tokio::task::spawn_blocking(move || server.queue.statuses(None)).await {
+    let state = match filter.state.as_deref().map(parse_state).transpose() {
+        Ok(state) => state,
+        Err(()) => return response(StatusCode::BAD_REQUEST, "Unknown job state"),
+    };
+    match tokio::task::spawn_blocking(move || server.queue.list_statuses(state)).await {
         Ok(Ok(jobs)) => Json(json!({ "jobs": jobs })).into_response(),
         other => {
             eprintln!("Queue status failed: {other:?}");
             response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read the queue")
         }
     }
+}
+
+/// Parses a job state name as it appears in JSON, such as `awaiting_input`.
+fn parse_state(name: &str) -> std::result::Result<JobState, ()> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| ())
 }
 
 async fn show_job(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
@@ -306,7 +391,9 @@ fn serve() -> Result<()> {
             .route("/v1/jobs", get(list_jobs).post(submit))
             .route("/v1/jobs/{id}", get(show_job))
             .route("/v1/jobs/{id}/answer", post(answer_job))
-            .route("/v1/jobs/{id}/feedback", post(feedback_job))
+            .route("/v1/jobs/{id}/feedback", get(job_feedback).post(feedback_job))
+            .route("/v1/jobs/{id}/requeue", post(requeue_job))
+            .route("/v1/events", get(list_events))
             .with_state(server);
         eprintln!("Ticket submission API listening on {}", listener.local_addr()?);
         axum::serve(listener, routes)
