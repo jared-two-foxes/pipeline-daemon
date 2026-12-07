@@ -106,6 +106,9 @@ pub struct Event {
     /// Unix seconds before which delivery is not retried.
     #[serde(default)]
     pub next_attempt: u64,
+    /// Whether a sink has accepted the event. Delivered events stay in the log for the feed.
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -128,6 +131,7 @@ fn emit(jobs: &mut Jobs, job_id: u64, kind: EventKind, detail: String) {
     };
     jobs.last_event_id += 1;
     jobs.events.push(Event {
+        delivered: false,
         id: jobs.last_event_id,
         job_id,
         kind,
@@ -137,6 +141,26 @@ fn emit(jobs: &mut Jobs, job_id: u64, kind: EventKind, detail: String) {
         detail,
         attempts: 0,
         next_attempt: 0,
+    });
+    prune_events(jobs);
+}
+
+/// Events kept for the feed. Only delivered events are pruned, oldest first.
+const MAX_EVENTS: usize = 1000;
+
+fn prune_events(jobs: &mut Jobs) {
+    let excess = jobs.events.len().saturating_sub(MAX_EVENTS);
+    if excess == 0 {
+        return;
+    }
+    let mut remaining = excess;
+    jobs.events.retain(|event| {
+        if remaining > 0 && event.delivered {
+            remaining -= 1;
+            false
+        } else {
+            true
+        }
     });
 }
 
@@ -274,6 +298,24 @@ pub fn revision_limit() -> Result<u64> {
     ensure!(limit <= 20, "PIPELINE_REVISION_LIMIT must be 0–20");
     Ok(limit)
 }
+
+/// Why a job could not be requeued.
+#[derive(Debug)]
+pub enum RequeueError {
+    NotFound,
+    NotBlocked,
+}
+
+impl std::fmt::Display for RequeueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("No job has that ID"),
+            Self::NotBlocked => f.write_str("Only a blocked job can be requeued"),
+        }
+    }
+}
+
+impl std::error::Error for RequeueError {}
 
 /// Why direct feedback was refused.
 #[derive(Debug)]
@@ -426,12 +468,32 @@ impl Queue {
     /// Requeues a blocked job after an operator has inspected it.
     pub fn requeue(&self, id: u64) -> Result<()> {
         self.access(true, |state| {
-            let job = state.jobs.iter_mut()
-                .find(|job| job.id == id && job.state == State::Blocked)
-                .context("Requeue requires a blocked job ID")?;
+            let job = state.jobs.iter_mut().find(|job| job.id == id).ok_or(RequeueError::NotFound)?;
+            if job.state != State::Blocked {
+                return Err(RequeueError::NotBlocked.into());
+            }
             job.state = State::Queued;
             job.detail = None;
             Ok(())
+        })
+    }
+
+    /// Job statuses, optionally only those in one state.
+    pub fn list_statuses(&self, state: Option<State>) -> Result<Vec<JobStatus>> {
+        self.access(false, |jobs| {
+            Ok(jobs.jobs.iter()
+                .filter(|job| state.is_none_or(|wanted| job.state == wanted))
+                .map(JobStatus::from)
+                .collect())
+        })
+    }
+
+    /// Feedback waiting for a job's next run, and the item keys already handled.
+    pub fn feedback_status(&self, id: u64) -> Result<Option<(Vec<FeedbackItem>, Vec<String>)>> {
+        self.access(false, |jobs| {
+            Ok(jobs.jobs.iter()
+                .find(|job| job.id == id)
+                .map(|job| (job.feedback.clone(), job.handled_reviews.clone())))
         })
     }
 
@@ -503,15 +565,28 @@ impl Queue {
     /// Returns events whose delivery is due at `now` (Unix seconds).
     pub fn due_events(&self, now: u64) -> Result<Vec<Event>> {
         self.access(false, |jobs| {
-            Ok(jobs.events.iter().filter(|event| event.next_attempt <= now).cloned().collect())
+            Ok(jobs.events.iter()
+                .filter(|event| !event.delivered && event.next_attempt <= now)
+                .cloned()
+                .collect())
         })
     }
 
-    /// Removes an event after its delivery succeeded.
+    /// Marks an event delivered. It stays in the log so the feed can still return it.
     pub fn mark_delivered(&self, id: u64) -> Result<()> {
         self.access(true, |jobs| {
-            jobs.events.retain(|event| event.id != id);
+            if let Some(event) = jobs.events.iter_mut().find(|event| event.id == id) {
+                event.delivered = true;
+            }
             Ok(())
+        })
+    }
+
+    /// Returns up to `limit` events with an ID after `after`, oldest first. Delivered and pending
+    /// events are both returned. Old delivered events may have been pruned.
+    pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>> {
+        self.access(false, |jobs| {
+            Ok(jobs.events.iter().filter(|event| event.id > after).take(limit).cloned().collect())
         })
     }
 
@@ -527,10 +602,13 @@ impl Queue {
         })
     }
 
-    /// Drops every pending event. Used when no notification sink is configured.
+    /// Marks every pending event delivered without sending it. Used when no notification sink
+    /// is configured. The events remain in the feed.
     pub fn discard_events(&self) -> Result<()> {
         self.access(true, |jobs| {
-            jobs.events.clear();
+            for event in &mut jobs.events {
+                event.delivered = true;
+            }
             Ok(())
         })
     }
@@ -827,5 +905,106 @@ mod feedback_inbox_tests {
         assert_eq!(job.feedback.len(), 1);
         assert_eq!(job.feedback[0].text, "From a: fix it");
         assert_eq!(job.feedback[0].source, "github");
+    }
+}
+
+#[cfg(test)]
+mod control_surface_tests {
+    use super::*;
+
+    fn queue_with(state: State) -> (tempfile::TempDir, Queue) {
+        let directory = tempfile::tempdir().unwrap();
+        let queue = Queue { directory: directory.path().to_path_buf() };
+        queue.submit("owner/repo", "main", "linear", "SA-1").unwrap();
+        queue.access(true, |jobs| {
+            jobs.jobs[0].state = state;
+            Ok(())
+        }).unwrap();
+        (directory, queue)
+    }
+
+    fn emit_blocked(queue: &Queue, detail: &str) {
+        queue.access(true, |jobs| {
+            emit(jobs, 1, EventKind::Blocked, detail.into());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn delivered_events_stay_in_the_feed_with_a_cursor() {
+        let (_directory, queue) = queue_with(State::Blocked);
+        emit_blocked(&queue, "stuck");
+        let events = queue.due_events(u64::MAX).unwrap();
+        queue.mark_delivered(events[0].id).unwrap();
+        assert!(queue.due_events(u64::MAX).unwrap().is_empty());
+        let feed = queue.events_after(0, 10).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert!(feed[0].delivered);
+        assert!(queue.events_after(feed[0].id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn discarded_events_remain_in_the_feed() {
+        let (_directory, queue) = queue_with(State::Blocked);
+        emit_blocked(&queue, "stuck");
+        queue.discard_events().unwrap();
+        assert!(queue.due_events(u64::MAX).unwrap().is_empty());
+        assert_eq!(queue.events_after(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pruning_removes_only_delivered_events() {
+        let (_directory, queue) = queue_with(State::Blocked);
+        queue.access(true, |jobs| {
+            for _ in 0..(MAX_EVENTS + 5) {
+                emit(jobs, 1, EventKind::Blocked, "x".into());
+            }
+            Ok(())
+        }).unwrap();
+        // Nothing has been delivered, so nothing may be pruned.
+        assert_eq!(queue.due_events(u64::MAX).unwrap().len(), MAX_EVENTS + 5);
+        queue.discard_events().unwrap();
+        emit_blocked(&queue, "newest");
+        let kept = queue.events_after(0, usize::MAX).unwrap();
+        assert_eq!(kept.len(), MAX_EVENTS);
+        assert_eq!(kept.last().unwrap().detail, "newest");
+    }
+
+    #[test]
+    fn requeue_reports_missing_and_unblocked_jobs() {
+        let (_directory, queue) = queue_with(State::Queued);
+        assert!(matches!(
+            queue.requeue(99).unwrap_err().downcast_ref(),
+            Some(RequeueError::NotFound)
+        ));
+        assert!(matches!(
+            queue.requeue(1).unwrap_err().downcast_ref(),
+            Some(RequeueError::NotBlocked)
+        ));
+        queue.access(true, |jobs| {
+            jobs.jobs[0].state = State::Blocked;
+            Ok(())
+        }).unwrap();
+        queue.requeue(1).unwrap();
+        assert_eq!(queue.jobs(Some(1)).unwrap()[0].state, State::Queued);
+    }
+
+    #[test]
+    fn list_statuses_filters_by_state() {
+        let (_directory, queue) = queue_with(State::AwaitingInput);
+        queue.submit("owner/repo", "main", "linear", "SA-2").unwrap();
+        assert_eq!(queue.list_statuses(None).unwrap().len(), 2);
+        assert_eq!(queue.list_statuses(Some(State::AwaitingInput)).unwrap().len(), 1);
+        assert!(queue.list_statuses(Some(State::Done)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn feedback_status_reports_pending_items_and_handled_keys() {
+        let (_directory, queue) = queue_with(State::AwaitingReview);
+        queue.submit_feedback(1, "Rename it", 3).unwrap();
+        let (pending, handled) = queue.feedback_status(1).unwrap().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(handled.is_empty());
+        assert!(queue.feedback_status(99).unwrap().is_none());
     }
 }

@@ -142,6 +142,7 @@ mod tests {
             detail: detail.into(),
             attempts: 0,
             next_attempt: 0,
+            delivered: false,
         }
     }
 

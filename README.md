@@ -123,6 +123,23 @@ ignored, with the reason.
 Submit jobs explicitly through the CLI or the submission API. Linear polling
 and webhooks are future work.
 
+### Control endpoints
+
+All endpoints need `Authorization: Bearer $PIPELINE_API_TOKEN`.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /v1/jobs?state=awaiting_input` | Jobs, optionally filtered by state. |
+| `GET /v1/jobs/{id}` | One job's status. |
+| `POST /v1/jobs/{id}/answer` | Answer a question (`{"answer": "..."}`). |
+| `POST /v1/jobs/{id}/feedback` | Direct feedback while a PR is open (`{"feedback": "..."}`). |
+| `GET /v1/jobs/{id}/feedback` | Pending feedback and the review item keys already handled. |
+| `POST /v1/jobs/{id}/requeue` | Requeue a blocked job. Returns 409 for any other state. |
+| `GET /v1/events?after=ID&limit=N` | Notification events after a cursor, oldest first. Limit 1–500, default 100. Use `next` as the following cursor. |
+
+Events stay in the log after delivery so the feed can return them. The log keeps the newest
+1,000 delivered events. Undelivered events are never pruned.
+
 ### Feedback sources
 
 Feedback for a job from every source goes into one inbox, and a revision run receives all
