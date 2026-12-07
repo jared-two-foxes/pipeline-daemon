@@ -123,6 +123,16 @@ ignored, with the reason.
 Submit jobs explicitly through the CLI or the submission API. Linear polling
 and webhooks are future work.
 
+### MCP server
+
+`pipeline-mcp` exposes the control endpoints as tools for an assistant over stdio. Set
+`PIPELINE_API_URL` to the API base URL (https, or http to a loopback address) and
+`PIPELINE_API_TOKEN` to the same token the daemon uses.
+
+Tools: `submit_job`, `list_jobs`, `get_job`, `answer_job`, `add_feedback`, `get_feedback`,
+`requeue_job`, and `list_events`. `submit_job` and `add_feedback` refuse to call the API
+unless `confirm` is `true`, so the assistant must show the user the details first.
+
 ### Control endpoints
 
 All endpoints need `Authorization: Bearer $PIPELINE_API_TOKEN`.
