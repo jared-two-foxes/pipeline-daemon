@@ -123,6 +123,21 @@ ignored, with the reason.
 Submit jobs explicitly through the CLI or the submission API. Linear polling
 and webhooks are future work.
 
+### Feedback sources
+
+Feedback for a job from every source goes into one inbox, and a revision run receives all
+pending items together. Each item records its source and author.
+
+- **GitHub:** review comments and reviews on the job's pull request. Only authors with write
+  access count, and the daemon's own comments are ignored.
+- **Direct:** an operator sends feedback while the pull request is open, with
+  `pipeline-daemon feedback JOB_ID 'TEXT'` or `POST /v1/jobs/{id}/feedback` with
+  `{"feedback": "..."}`. Feedback is refused while a run is active. Direct input uses the same
+  revision limit as review comments.
+
+Slack thread replies are planned as a third source. They need a Slack bot token and an inbound
+endpoint, so they are not included yet.
+
 ### Work sources
 
 Each job names a source. `linear` (the default) takes an issue ID such as `SA-123`,

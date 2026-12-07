@@ -6,7 +6,8 @@ mod notify;
 
 use pipeline_core::{
     input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
-    queue::{Job, Queue, State},
+    feedback::{render, FeedbackItem},
+    queue::{revision_limit, Job, Queue, State},
 };
 use std::{
     collections::HashMap,
@@ -70,8 +71,8 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     if let Some(answer) = &job.answer {
         command.env(ANSWER_ENV, answer);
     }
-    if let Some(feedback) = &job.review_feedback {
-        command.env(REVIEW_ENV, feedback);
+    if !job.feedback.is_empty() {
+        command.env(REVIEW_ENV, render(&job.feedback));
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -122,9 +123,6 @@ fn pull_request_for(job: &Job) -> Result<Option<u64>> {
     github::find_pull_request(&job.repository, &job.base, &branch)
 }
 
-/// Largest feedback text handed to a revision run.
-const MAX_FEEDBACK_CHARS: usize = 16 * 1024;
-
 /// Checks each awaiting-review job once. A merged or closed pull request finishes its job.
 /// New change requests from users with write access start a revision, up to `limit` rounds.
 fn poll_reviews(queue: &Queue, limit: u64) -> Result<()> {
@@ -159,7 +157,7 @@ fn review_job(
     }
 
     let mut handled = Vec::new();
-    let mut requests = Vec::new();
+    let mut items = Vec::new();
     for item in github::feedback(&job.repository, number)? {
         if job.handled_reviews.contains(&item.key) || handled.contains(&item.key) {
             continue;
@@ -179,33 +177,19 @@ fn review_job(
             }
         };
         if allowed {
-            requests.push(format!("From @{} ({}):\n{text}", item.author, item.at));
+            items.push(FeedbackItem {
+                key: format!("github:{}", item.key),
+                source: "github".into(),
+                author: item.author.clone(),
+                at: item.at.to_string(),
+                text: text.to_owned(),
+            });
         }
     }
-    let feedback = (!requests.is_empty()).then(|| truncate_chars(&requests.join("\n\n"), MAX_FEEDBACK_CHARS));
-    queue.apply_feedback(job.id, &handled, feedback, limit)
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(limit).collect();
-    cut.push_str("\n\n[Feedback truncated]");
-    cut
+    queue.apply_feedback(job.id, &handled, items, limit)
 }
 
 /// Maximum revision rounds per job before an operator must answer. `PIPELINE_REVISION_LIMIT`.
-fn revision_limit() -> Result<u64> {
-    let limit: u64 = match env::var("PIPELINE_REVISION_LIMIT") {
-        Ok(value) => value.parse().context("PIPELINE_REVISION_LIMIT must be a whole number")?,
-        Err(env::VarError::NotPresent) => 3,
-        Err(error) => return Err(error).context("Reading PIPELINE_REVISION_LIMIT"),
-    };
-    ensure!(limit <= 20, "PIPELINE_REVISION_LIMIT must be 0–20");
-    Ok(limit)
-}
-
 fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     // Keep the lock file open for the whole run so a second daemon cannot start.
     let _lock = queue.acquire_daemon_lock()?;
@@ -297,9 +281,10 @@ fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
     let state = serde_json::to_value(job.state)?;
     println!("Job {id} ({}) PR #{number}: {}", job.ticket, state.as_str().unwrap_or_default());
     println!("Revision rounds: {} of {}", job.revisions, revision_limit()?);
-    match &job.review_feedback {
-        Some(feedback) => println!("Pending feedback:\n{feedback}"),
-        None => println!("Pending feedback: none"),
+    if job.feedback.is_empty() {
+        println!("Pending feedback: none");
+    } else {
+        println!("Pending feedback:\n{}", render(&job.feedback));
     }
     let me = github::current_login()?;
     let mut write_access: HashMap<String, bool> = HashMap::new();
@@ -348,11 +333,16 @@ fn run_cli() -> Result<()> {
             queue.answer(id, text)?;
             println!("Job {id} requeued with the answer");
         }
+        [action, id, text] if action == "feedback" => {
+            let id: u64 = id.parse()?;
+            queue.submit_feedback(id, text, revision_limit()?)?;
+            println!("Feedback recorded for job {id}");
+        }
         [action, id] if action == "requeue" => queue.requeue(id.parse()?)?,
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! It only reads and writes the shared queue. The daemon runs the jobs.
 
 use pipeline_core::{
-    queue::{AnswerError, Queue, SubmitError},
+    queue::{revision_limit, AnswerError, FeedbackError, Queue, SubmitError},
     validate::{validate_base, validate_repository},
 };
 use anyhow::{ensure, Context, Result};
@@ -96,8 +96,60 @@ fn is_json(headers: &HeaderMap) -> bool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FeedbackSubmission {
+    feedback: String,
+}
+
+#[derive(Deserialize)]
 struct AnswerSubmission {
     answer: String,
+}
+
+async fn feedback_job(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<u64>,
+    request: Request,
+) -> Response {
+    if !is_authorized(&server, request.headers()) {
+        return unauthorized();
+    }
+    if !is_json(request.headers()) {
+        return response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected application/json");
+    }
+    let Ok(permit) = server.submissions.clone().try_acquire_owned() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, "Submission service is busy");
+    };
+    let body = match timeout(Duration::from_secs(5), to_bytes(request.into_body(), 16 * 1024)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return response(StatusCode::BAD_REQUEST, "Request body is unreadable or exceeds 16 KiB"),
+        Err(_) => return response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"),
+    };
+    let Ok(submission) = serde_json::from_slice::<FeedbackSubmission>(&body) else {
+        return response(StatusCode::BAD_REQUEST, "Expected a feedback string");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        server.queue.submit_feedback(id, &submission.feedback, revision_limit()?)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({ "id": id, "accepted": true })).into_response(),
+        Ok(Err(error)) => match error.downcast_ref::<FeedbackError>() {
+            Some(FeedbackError::NotFound) => response(StatusCode::NOT_FOUND, "No job has that ID"),
+            Some(FeedbackError::NotAwaitingReview) => {
+                response(StatusCode::CONFLICT, "Feedback is accepted while a pull request is open")
+            }
+            Some(FeedbackError::Invalid(message)) => response(StatusCode::BAD_REQUEST, message),
+            None => {
+                eprintln!("Feedback failed: {error:?}");
+                response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the feedback")
+            }
+        },
+        Err(error) => {
+            eprintln!("Feedback task failed: {error:?}");
+            response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the feedback")
+        }
+    }
 }
 
 async fn answer_job(
@@ -254,6 +306,7 @@ fn serve() -> Result<()> {
             .route("/v1/jobs", get(list_jobs).post(submit))
             .route("/v1/jobs/{id}", get(show_job))
             .route("/v1/jobs/{id}/answer", post(answer_job))
+            .route("/v1/jobs/{id}/feedback", post(feedback_job))
             .with_state(server);
         eprintln!("Ticket submission API listening on {}", listener.local_addr()?);
         axum::serve(listener, routes)
