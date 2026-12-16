@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use yaml_rust2::{parser::{Event, Parser}, scanner::TScalarStyle};
 
-const PATH: &str = ".pipeline-worker.yml";
+const PATH: &str = ".daemon/services.yml";
 const MAX_BYTES: usize = 8 * 1024;
 // RESERVED_KEYWORD entries in PostgreSQL 16 src/include/parser/kwlist.h.
 const RESERVED_WORDS: &str = "all analyse analyze and any array as asc asymmetric both case cast \
@@ -166,6 +166,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         capture(git(root.path()).args(["init", "-q"])).unwrap();
+        fs::create_dir(root.path().join(".daemon")).unwrap();
         root
     }
 
@@ -186,6 +187,25 @@ mod tests {
         fs::write(root.path().join(PATH), "invalid revised manifest").unwrap();
         commit(root.path());
         assert_eq!(load(root.path(), &baseline).unwrap().unwrap().database, "ordna_test");
+    }
+
+    #[test]
+    fn old_root_manifest_does_not_activate_services() {
+        let root = repo();
+        fs::write(root.path().join(".pipeline-worker.yml"), VALID).unwrap();
+        let baseline = commit(root.path());
+        assert!(load(root.path(), &baseline).unwrap().is_none());
+    }
+
+    #[test]
+    fn does_not_follow_a_symlinked_manifest_directory() {
+        let root = repo();
+        fs::create_dir(root.path().join("alternative")).unwrap();
+        fs::write(root.path().join("alternative/services.yml"), VALID).unwrap();
+        fs::remove_dir(root.path().join(".daemon")).unwrap();
+        symlink("alternative", root.path().join(".daemon")).unwrap();
+        let baseline = commit(root.path());
+        assert!(load(root.path(), &baseline).unwrap().is_none());
     }
 
     #[test]

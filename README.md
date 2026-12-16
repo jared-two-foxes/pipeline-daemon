@@ -39,7 +39,7 @@ Use a small ticket with clear acceptance criteria and a target repository you tr
 ## Worker services
 
 A target repository can request one disposable PostgreSQL service by committing
-`.pipeline-worker.yml` at its root on the base branch:
+`.daemon/services.yml` on the base branch:
 
 ```yaml
 version: 1
@@ -52,8 +52,9 @@ services:
 ```
 
 The supervisor reads the file from the job's recorded base commit, not from
-changes made by the worker. Without the file, the normal worker runs without
-a managed service. Only this schema is supported; database names are lowercase
+changes made by the worker. Without `.daemon/services.yml`, the worker runs
+without a managed service. The earlier root-level `.pipeline-worker.yml` path
+is not read. Only this schema is supported; database names are lowercase
 ASCII identifiers (up to 63 characters, with digits and underscores after the
 first letter) and must not be reserved names. `allow_create_database` defaults
 to `false`; set it to `true` for tests such as `#[sqlx::test]` that create their
