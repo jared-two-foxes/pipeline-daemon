@@ -107,6 +107,8 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
 }
 
 fn parse(text: &str) -> Result<PostgresSpec> {
+    ensure!(!text.trim_start_matches('\u{feff}').lines().any(|line| line.starts_with('%')),
+        "YAML directives are not supported in {PATH}");
     let mut parser = Parser::new_from_str(text);
     ensure!(next(&mut parser)? == Event::StreamStart && next(&mut parser)? == Event::DocumentStart
         && next(&mut parser)? == Event::MappingStart(0, None), "Expected one mapping in {PATH}");
@@ -146,6 +148,7 @@ mod tests {
             format!("{VALID}    allow_create_database: 'true'\n"),
             format!("{VALID}    database: duplicate\n"),
             format!("{VALID}---\n{VALID}"),
+            format!("%YAML 1.2\n---\n{VALID}"),
             VALID.replace("database: ordna_test", "database: &value ordna_test"),
             VALID.replace("database: ordna_test", "database: *value"),
             VALID.replace("database: ordna_test", "database: !!str ordna_test"),

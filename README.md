@@ -68,7 +68,21 @@ can’t set an arbitrary image, Docker options, or shell commands.
 
 Provisioning creates the login and empty database but doesn't run project
 migrations. Keep migrations and tests in the project’s verification commands;
-no project checks or publication gates are skipped. The following opt-in smoke
+no project checks or publication gates are skipped. Rebuild the host supervisor
+(`cargo build --locked --release -p linear-ticket-worker`) before dispatching a
+job that uses this feature. An existing job keeps its recorded base: adding
+the manifest to the base branch does not change a blocked job's checkout. To
+try the new baseline, submit with fresh state paths rather than replacing the
+existing queue or checkout.
+
+The supervisor stops the worker before removing the database and network. If
+it cannot confirm cleanup, it retains the job's `.lock` directory; its
+`services` file lists only the owned network and Postgres container names.
+Before removing any retained lock, verify that no worker is active (see `cid`
+or look for the job directory bind mount), then remove only the recorded
+service container and network once you have confirmed their ownership.
+
+The following opt-in smoke
 test uses the local Docker engine to verify connectivity, test-role privileges,
 and teardown without using a running development database:
 

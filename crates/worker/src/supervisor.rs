@@ -1,4 +1,7 @@
-use crate::{capture, git, sha, Checked, Job};
+use crate::{
+    capture, git, service_manifest::{self, PostgresSpec}, service_runtime::PostgresService,
+    sha, Checked, Job,
+};
 use anyhow::{bail, ensure, Context, Result};
 use pipeline_core::{
     input::{clear_input_request, read_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
@@ -9,12 +12,49 @@ use serde::Deserialize;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
 };
 
 struct JobLock {
     directory: PathBuf,
     worker_may_be_running: bool,
+    service: Option<PostgresService>,
+}
+
+impl JobLock {
+    fn prepare_service(&mut self, spec: Option<PostgresSpec>) -> Result<()> {
+        if let Some(spec) = spec {
+            let service = PostgresService::new(spec)?;
+            let (network, container) = service.names();
+            fs::write(self.directory.join("services"), format!("network={network}\npostgres={container}\n"))
+                .context("Recording worker service resources")?;
+            self.service.insert(service).start()?;
+        }
+        Ok(())
+    }
+
+    fn configure_worker(&self, command: &mut Command) {
+        if let Some(service) = &self.service {
+            service.configure_worker(command);
+        }
+    }
+
+    fn clean_service(&mut self) -> Result<()> {
+        if let Some(service) = &self.service {
+            service.cleanup()?;
+            self.service = None;
+        }
+        Ok(())
+    }
+
+    fn worker_exited(&mut self, status: ExitStatus) -> Result<bool> {
+        let needs_input = status.code() == Some(NEEDS_INPUT_EXIT);
+        ensure!(status.success() || needs_input, "docker exited with {status}");
+        // Other exits are handled by Drop, which confirms that the worker stopped.
+        self.worker_may_be_running = false;
+        self.clean_service().context("Cleaning up worker services")?;
+        Ok(needs_input)
+    }
 }
 
 impl Drop for JobLock {
@@ -27,7 +67,12 @@ impl Drop for JobLock {
             );
             return;
         }
+        if let Err(error) = self.clean_service() {
+            eprintln!("Could not confirm service cleanup. Retaining {}: {error:#}", self.directory.display());
+            return;
+        }
         let _ = fs::remove_file(cid);
+        let _ = fs::remove_file(self.directory.join("services"));
         let _ = fs::remove_dir(&self.directory);
     }
 }
@@ -127,6 +172,7 @@ pub fn execute(
     let mut lock = JobLock {
         directory: lock_path.clone(),
         worker_may_be_running: false,
+        service: None,
     };
     fs::create_dir_all(&work)?;
     ensure!(
@@ -145,6 +191,7 @@ pub fn execute(
         requirements: requirements.clone(),
     };
     prepare(&work, &remote, &mut job)?;
+    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline)?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
@@ -225,6 +272,8 @@ pub fn execute(
             &format!("REVIEW_MODEL_ROUTES={routes}"),
         ]);
     }
+    lock.prepare_service(service_spec)?;
+    lock.configure_worker(&mut command);
     lock.worker_may_be_running = true;
     let status = command
         .args([
@@ -237,15 +286,11 @@ pub fn execute(
         ])
         .status()
         .context("Starting docker")?;
-    if status.code() == Some(NEEDS_INPUT_EXIT) {
-        // The container exited cleanly after the model asked for a decision.
-        lock.worker_may_be_running = false;
+    if lock.worker_exited(status)? {
         let question = read_input_request(&work.join("repo"))?
             .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());
         return Err(NeedsInput(question).into());
     }
-    ensure!(status.success(), "docker exited with {status}");
-    lock.worker_may_be_running = false;
     let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
     ensure!(
         checked.ticket == ticket
@@ -436,6 +481,10 @@ fn publish_draft(
         ),
     ]))
 }
+
+#[cfg(test)]
+#[path = "supervisor_service_tests.rs"]
+mod service_tests;
 
 #[cfg(test)]
 mod tests {
