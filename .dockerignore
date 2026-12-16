@@ -1,3 +1,6 @@
 .git
 target
 .ticket-worker
+**/.env
+**/.env.*
+!**/.env.example

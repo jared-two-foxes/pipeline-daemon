@@ -24,3 +24,8 @@ rustc-ice-*.txt
 #.idea/
 
 /.ticket-worker/
+
+# Local daemon configuration and credentials
+.env
+.env.*
+!.env.example

@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1"
+dotenvy = "0.15.7"
 libc = "0.2"
 pipeline-core = { path = "../pipeline-core" }
 serde = { version = "1", features = ["derive"] }

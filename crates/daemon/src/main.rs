@@ -1,6 +1,7 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
 use anyhow::{bail, ensure, Context, Result};
+mod env_file;
 mod github;
 mod notify;
 
@@ -314,8 +315,14 @@ fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
 
 fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    let (config, args) = match args.as_slice() {
+        [flag, path, rest @ ..] if flag == "--env-file" => (Some(Path::new(path)), rest),
+        [flag] if flag == "--env-file" => bail!("Expected --env-file PATH"),
+        rest => (None, rest),
+    };
+    env_file::load(config)?;
     let queue = Queue::from_env()?;
-    match args.as_slice() {
+    match args {
         [action, repository, base, ticket, rest @ ..] if action == "submit" => {
             let source = match rest {
                 [] => pipeline_core::source::DEFAULT_SOURCE,
@@ -342,7 +349,7 @@ fn run_cli() -> Result<()> {
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }
