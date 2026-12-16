@@ -68,7 +68,8 @@ impl PostgresService {
         ensure!(quiet(docker("30s").args([
             "run", "--detach", "--pull=never", "--name", &self.container, "--label", &label,
             "--network", &self.network, "--network-alias", HOST,
-            "--tmpfs", "/var/lib/postgresql/data",
+            "--cpus", "2", "--memory", "1g", "--memory-swap", "1g",
+            "--pids-limit", "128", "--tmpfs", "/var/lib/postgresql/data:size=768m",
             "--env", "POSTGRES_PASSWORD", "--env", "POSTGRES_DB", IMAGE,
         ]).env("POSTGRES_PASSWORD", &self.admin_password).env("POSTGRES_DB", &self.spec.database)),
             "Could not start disposable Postgres container {}", self.container);
@@ -168,6 +169,13 @@ mod tests {
         service.start()?;
         ensure!(service.owned("container", &service.container)?.len() == 1, "Expected one owned container");
         ensure!(service.owned("network", &service.network)?.len() == 1, "Expected one owned network");
+        let config = docker("15s").args(["inspect", "--format", "{{json .HostConfig}}", &service.container]).output()?;
+        ensure!(config.status.success(), "Could not inspect service container limits");
+        let config: serde_json::Value = serde_json::from_slice(&config.stdout)?;
+        ensure!(config["Memory"] == 1_073_741_824_u64 && config["MemorySwap"] == 1_073_741_824_u64
+            && config["NanoCpus"] == 2_000_000_000_u64 && config["PidsLimit"] == 128
+            && config["Tmpfs"]["/var/lib/postgresql/data"] == "size=768m",
+            "Docker did not apply the declared database resource limits");
         let ports = docker("15s").args(["port", &service.container]).output()?;
         ensure!(ports.status.success() && ports.stdout.is_empty(), "Expected no published database ports");
         let mut cmd = docker("45s");
@@ -179,6 +187,28 @@ mod tests {
         ensure!(output.stdout == expected, "Unexpected database role or privileges");
         ensure!(service.start().is_err(), "A duplicate attempt network must not be accepted");
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the local Docker engine and Postgres 16 image"]
+    fn docker_cleanup_waits_for_network_endpoints() -> Result<()> {
+        let service = PostgresService::new(spec(false))?;
+        let endpoint = format!("pipeline-test-endpoint-{}", service.token);
+        let exercised = (|| -> Result<()> {
+            service.start()?;
+            ensure!(quiet(docker("30s").args(["run", "--detach", "--pull=never", "--name", &endpoint,
+                "--network", &service.network, "--entrypoint", "sleep", IMAGE, "120"])),
+                "Could not attach synthetic cleanup-test endpoint");
+            let failure = service.cleanup().expect_err("A connected Docker endpoint must prevent network removal");
+            ensure!(failure.to_string().contains(&service.network), "Cleanup error did not identify the retained network");
+            ensure!(service.owned("container", &service.container)?.is_empty(), "The database should be removed before the network");
+            ensure!(service.owned("network", &service.network)?.len() == 1, "Expected the same retained network");
+            Ok(())
+        })();
+        let _ = quiet(docker("30s").args(["container", "rm", "--force", &endpoint]));
+        let cleanup = service.cleanup();
+        exercised?;
+        cleanup
     }
 
     #[test]

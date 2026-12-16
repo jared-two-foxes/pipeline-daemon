@@ -62,9 +62,13 @@ Postgres superuser.
 
 Each attempt gets a new PostgreSQL 16 instance and a dedicated Docker bridge.
 The service publishes no host port, uses temporary database storage, and does
-not use host database credentials or your existing database. The attached
-worker receives a generated `DATABASE_URL` with hostname `postgres`. The file
-can’t set an arbitrary image, Docker options, or shell commands.
+not use host database credentials or your existing database. The supervisor
+waits for PostgreSQL to accept TCP connections and prepares the login before
+launching the worker. Tests should use the supplied `DATABASE_URL` with
+hostname `postgres`, not `localhost`. The service is limited to two CPUs, 1 GiB
+of memory without additional swap, 128 processes, and 768 MiB of temporary
+database storage. The file can’t set an arbitrary image, Docker options, or
+shell commands.
 
 Provisioning creates the login and empty database but doesn't run project
 migrations. Keep migrations and tests in the project’s verification commands;
