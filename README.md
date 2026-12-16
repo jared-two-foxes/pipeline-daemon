@@ -36,6 +36,46 @@ The chain is used when delivery-pipeline starts a continuation after an eligible
 
 Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For target-specific dependencies, use a derived image and set `TICKET_WORKER_IMAGE`.
 
+## Worker services
+
+A target repository can request one disposable PostgreSQL service by committing
+`.pipeline-worker.yml` at its root on the base branch:
+
+```yaml
+version: 1
+services:
+  postgres:
+    type: postgres
+    version: 16
+    database: ordna_test
+    allow_create_database: true
+```
+
+The supervisor reads the file from the job's recorded base commit, not from
+changes made by the worker. Without the file, the normal worker runs without
+a managed service. Only this schema is supported; database names are lowercase
+ASCII identifiers (up to 63 characters, with digits and underscores after the
+first letter) and must not be reserved names. `allow_create_database` defaults
+to `false`; set it to `true` for tests such as `#[sqlx::test]` that create their
+own databases. The generated login owns the named database but is not a
+Postgres superuser.
+
+Each attempt gets a new PostgreSQL 16 instance and a dedicated Docker bridge.
+The service publishes no host port, uses temporary database storage, and does
+not use host database credentials or your existing database. The attached
+worker receives a generated `DATABASE_URL` with hostname `postgres`. The file
+can’t set an arbitrary image, Docker options, or shell commands.
+
+Provisioning creates the login and empty database but doesn't run project
+migrations. Keep migrations and tests in the project’s verification commands;
+no project checks or publication gates are skipped. The following opt-in smoke
+test uses the local Docker engine to verify connectivity, test-role privileges,
+and teardown without using a running development database:
+
+```sh
+cargo test --locked -p linear-ticket-worker service_runtime::tests::docker_lifecycle -- --ignored
+```
+
 ## Inspect and retry
 
 The default job directory is `.ticket-worker/OWNER/REPO/REFERENCE/`. It contains the dedicated checkout and, on a passed run, `result.json` and `checked.bundle`. Use `TICKET_WORKER_STATE` to choose a different root. The default worker timeout is one hour. Set `TICKET_WORKER_TIMEOUT` in seconds to override it.

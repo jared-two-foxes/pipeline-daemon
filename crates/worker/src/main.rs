@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod service_manifest;
+#[cfg(test)]
+mod service_runtime;
 mod supervisor;
 mod worker;
 
