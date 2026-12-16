@@ -44,6 +44,32 @@ Repeat the same command to resume from persisted Scaffold state or to reuse a cu
 
 Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. A remote branch at another commit blocks publication.
 
+### Recover from an invalid Scaffold design reference
+
+If a worker reports `Approved design digest mismatch` and the saved design
+reference is the literal `sha256:context`, rebuild the worker image and submit
+a fresh job. The new image resolves the shorthand during initialization only;
+it does not repair existing ledgers. Do not edit `.scaffold` or requeue the old
+job for this error. If you already answered a question, keep the job’s
+`operator-answer.md` from its state directory for reference.
+
+For an isolated daemon retry, use a new image tag and new state paths. From the
+repository root in the same shell you use for daemon settings and credentials:
+
+```sh
+docker build -t linear-ticket-worker:design-ref-fix .
+STATE="$(mktemp -d "$HOME/pipeline-retry.XXXXXX")"
+export TICKET_WORKER_IMAGE=linear-ticket-worker:design-ref-fix
+export PIPELINE_DAEMON_STATE="$STATE/queue"
+export TICKET_WORKER_STATE="$STATE/jobs"
+export PIPELINE_PUBLISH=0
+target/release/pipeline-daemon submit OWNER/REPO BASE SA-123
+target/release/pipeline-daemon run --once
+```
+
+If the new job asks the same question, submit the preserved answer to its new
+job ID, then run the daemon again. The original queue and checkout remain intact.
+
 ## Run the queue on a dedicated server
 
 Build with Rust 1.89 or newer and configure Docker, the worker image,
