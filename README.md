@@ -68,6 +68,29 @@ target/release/pipeline-daemon status
 target/release/pipeline-daemon run
 ```
 
+Instead of exporting settings each time, run `cp .env.example .env` and fill in
+`.env`. Every `pipeline-daemon` command loads `.env` from its current working
+directory, if present. It does not search parent directories. For a different
+file, put `--env-file` before the subcommand:
+
+```sh
+target/release/pipeline-daemon --env-file /path/to/.env.production run
+```
+
+An explicit file replaces the default, and missing explicit or invalid files
+fail startup. Exported variables take precedence, even if empty. The daemon
+loads the file at startup; restart it after editing settings. Relative state
+paths are resolved from the working directory, not the file's directory.
+The separate `pipeline-api` and standalone worker commands still use their
+process environment.
+
+Use only trusted env files and restrict access to those containing secrets
+(e.g. `chmod 600 .env` on Linux). Keep private files named `.env` or `.env.*`
+so the Git and Docker ignore rules apply; `.env.example` is a public template.
+To use a separate GitHub identity, point `GH_CONFIG_DIR` at its configuration
+and authenticate `gh` and Git once as that account; the file does not log in
+for you.
+
 Give the service account exclusive write access to both state directories
 and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
