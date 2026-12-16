@@ -26,10 +26,14 @@ ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
 COPY verification.mjs review-escalation.patch ./
-RUN git apply review-escalation.patch \
+COPY worker/scaffold-launcher.py worker/scaffold-smoke.py /opt/worker/
+RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
+ && install -m 0755 /opt/worker/scaffold-launcher.py /opt/scaffold/bin/scaffold \
+ && git apply review-escalation.patch \
  && npm ci --include=peer \
  && npm install --no-save --package-lock=false @sinclair/typebox@0.34 \
  && node mcp/start.mjs --check \
+ && /opt/scaffold/bin/python /opt/worker/scaffold-smoke.py \
  && pi install /opt/delivery \
  && chmod -R a+rX /opt/pi-agent
 ENTRYPOINT ["/usr/local/bin/linear-ticket-worker"]

@@ -1,0 +1,117 @@
+"""Run inside the worker image with its actual Scaffold and evidence adapter."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+CONTEXT = "  Worker smoke: café 雪\nExact context with trailing whitespace. \n"
+DESIGN_REF = "sha256:" + hashlib.sha256(CONTEXT.encode("utf-8")).hexdigest()
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+def fixture(repo, feature, context=CONTEXT, reference="sha256:context"):
+    git(repo, "init", "-q", "-b", "worker-smoke")
+    git(repo, "-c", "user.name=Smoke", "-c", "user.email=smoke@example.test",
+        "commit", "--allow-empty", "-qm", "Baseline")
+    return json.dumps({
+        "id": feature,
+        "title": "Smoke test",
+        "objective": "Exercise the worker image's Scaffold initialization",
+        "context": context,
+        "requirements": [{"id": feature + ".AC1", "text": "Retain the exact context"}],
+        "design_ref": reference,
+        "branch": "worker-smoke",
+        "baseline": git(repo, "rev-parse", "HEAD"),
+    }).encode("utf-8")
+
+
+def assert_summary(repo, feature, reference):
+    data = json.loads(subprocess.check_output(
+        ["scaffold", "feature", "summary", "--feature=" + feature], cwd=repo,
+    ))
+    assert data["summary"]["id"] == feature
+    assert data["summary"]["design_ref"] == reference
+    assert data["summary"]["phase"] == "design"
+
+
+def verify(repo, feature):
+    assert_summary(repo, feature, DESIGN_REF)
+    state = json.loads(subprocess.check_output(
+        ["node", "/opt/delivery/verification.mjs", "state", feature], cwd=repo,
+    ))
+    assert state["design_ref"] == DESIGN_REF, state["design_ref"]
+    assert state["context"] == CONTEXT
+
+
+with tempfile.TemporaryDirectory() as root:
+    repo = Path(root)
+    raw = fixture(repo, "SMOKE-1")
+    subprocess.run(
+        ["scaffold", "feature", "init", "--feature", "SMOKE-1", "--input", "-"],
+        cwd=repo, input=raw, stdout=subprocess.DEVNULL, check=True,
+    )
+    verify(repo, "SMOKE-1")
+
+with tempfile.TemporaryDirectory() as root:
+    repo = Path(root)
+    raw = fixture(repo, "SMOKE-2")
+    path = repo / "init request.json"
+    path.write_bytes(raw)
+    subprocess.run(
+        ["scaffold", "init", "--feature=SMOKE-2", "--input=" + str(path)],
+        cwd=repo, stdout=subprocess.DEVNULL, check=True,
+    )
+    assert path.read_bytes() == raw
+    verify(repo, "SMOKE-2")
+
+with tempfile.TemporaryDirectory() as root:
+    repo = Path(root)
+    raw = fixture(repo, "SMOKE-3", reference=DESIGN_REF)
+    subprocess.run(
+        ["scaffold", "init", "--feature=SMOKE-3", "--input", "-"],
+        cwd=repo, input=raw, stdout=subprocess.DEVNULL, check=True,
+    )
+    verify(repo, "SMOKE-3")
+
+with tempfile.TemporaryDirectory() as root:
+    repo = Path(root)
+    explicit = "sha256:" + "f" * 64
+    raw = fixture(repo, "SMOKE-4", reference=explicit)
+    subprocess.run(
+        ["scaffold", "init", "--feature=SMOKE-4", "--input", "-"],
+        cwd=repo, input=raw, stdout=subprocess.DEVNULL, check=True,
+    )
+    assert_summary(repo, "SMOKE-4", explicit)
+    result = subprocess.run(
+        ["node", "/opt/delivery/verification.mjs", "state", "SMOKE-4"],
+        cwd=repo, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert b"Approved design digest mismatch" in result.stderr
+
+for context, malformed in [(" \n", False), ("private input\0", False), ("", True)]:
+    with tempfile.TemporaryDirectory() as root:
+        repo = Path(root)
+        raw = fixture(repo, "SMOKE-5", context=context)
+        if malformed:
+            raw = b'{"context": "private input'
+        result = subprocess.run(
+            ["scaffold", "init", "--feature=SMOKE-5", "--input", "-"],
+            cwd=repo, input=raw, capture_output=True,
+        )
+        assert result.returncode == 1
+        expected = (
+            b"Could not read Scaffold init input as UTF-8 JSON" if malformed
+            else b"requires a nonempty Scaffold design context"
+        )
+        assert expected in result.stderr
+        assert b"private input" not in result.stderr
+        assert not (repo / ".scaffold").exists()
+
+print("Worker Scaffold initialization smoke: 7 cases passed")
