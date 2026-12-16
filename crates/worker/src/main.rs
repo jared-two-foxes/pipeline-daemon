@@ -1,6 +1,8 @@
 //! Ticket worker. `run` is the host supervisor for one ticket. `worker` runs inside the
 //! container image and drives `pi` through the delivery-pipeline skills.
 
+#[cfg(test)]
+mod service_manifest;
 mod supervisor;
 mod worker;
 
