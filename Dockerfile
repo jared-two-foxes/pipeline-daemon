@@ -26,15 +26,16 @@ ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     PI_DELIVERY_MCP_SERVER=/opt/delivery/mcp/start.mjs \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
-COPY verification.mjs review-escalation.patch ./
+COPY verification.mjs review-escalation.patch continuation-input.patch worker/continuation-smoke.mjs ./
 COPY worker/scaffold-launcher.py worker/scaffold-smoke.py /opt/worker/
 # The worker copies this agent directory to /tmp. pi install would save ../delivery.
 RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
  && install -m 0755 /opt/worker/scaffold-launcher.py /opt/scaffold/bin/scaffold \
- && git apply review-escalation.patch \
+ && git apply review-escalation.patch continuation-input.patch \
  && npm ci --include=peer \
  && npm install --no-save --package-lock=false @sinclair/typebox@0.34 \
  && node mcp/start.mjs --check \
+ && node continuation-smoke.mjs \
  && /opt/scaffold/bin/python /opt/worker/scaffold-smoke.py \
  && mkdir -p /opt/pi-agent \
  && echo '{"packages":["/opt/delivery"]}' > /opt/pi-agent/settings.json \
