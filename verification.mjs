@@ -16,10 +16,14 @@ if (operation === 'state') {
   const result = validation?.history?.findLast(entry =>
     entry.event === 'finished' && entry.attempt_id === validation.current)?.result;
   const binding = result?.binding;
+  if (head === baseline) {
+    console.error(`Delivery incomplete for ${ticket}: HEAD is still at baseline ${baseline}. See the preceding delivery output for blockers. No result can be published.`);
+    process.exit(1);
+  }
   if (!['checked', 'verified'].includes(validation?.status) ||
       result?.status !== 'PASSED' || binding?.head !== head || feature.head !== head ||
       binding.branch !== branch || binding.baseline !== baseline ||
-      binding.task_revision !== feature.task_revision || head === baseline) {
+      binding.task_revision !== feature.task_revision) {
     throw new Error('No current passing validation at the configured branch and checkout HEAD');
   }
   const evidence = await readFeatureEvidence(cwd, result.reference);
