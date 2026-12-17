@@ -48,12 +48,139 @@ export REVIEW_ESCALATION_MODELS=opencode/gpt-6.2-sol,opencode/gpt-6.2-astra
 
 The chain is used when delivery-pipeline starts a continuation after an eligible incomplete review, such as a review that exhausted its budget. Completed verdicts and infrastructure failures do not trigger escalation. An explicit tool chain or the chain saved in the task receipt takes precedence. Rebuild the worker image after updating.
 
-Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For target-specific dependencies, use a derived image and set `TICKET_WORKER_IMAGE`.
+Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For dependencies outside the supported worker tools, use a derived image and set `TICKET_WORKER_IMAGE`.
 
-## Worker services
+## Worker tools and services
 
-A target repository can request one disposable PostgreSQL service by committing
-`.daemon/services.yml` on the base branch:
+Supply a version 1 worker manifest when submitting a job. The target repository
+doesn't need a daemon configuration file. You can reuse a YAML or JSON file
+outside the checkout or pipe the contents directly into the CLI.
+
+```sh
+pipeline-daemon submit OWNER/REPO main SA-123 --config ~/worker-configs/rust.yml
+printf '%s\n' '{"version":1,"tools":{"node":{"version":"22","install":"npm-ci"}}}' \
+  | pipeline-daemon submit OWNER/REPO main SA-124 --config -
+```
+
+The CLI accepts up to 8 KiB of UTF-8 input. Combine `--config` with
+`--source` in either order. HTTP clients can send an inline `config` object
+through [the submission API](#submit-a-ticket-remotely).
+
+You can request tools, a service, or both. For example, save the following
+as `~/worker-configs/rust.yml` to request a Rust formatter.
+
+```yaml
+version: 1
+tools:
+  rust:
+    version: "1.100.1"
+    components: [rustfmt]
+```
+
+The CLI and API validate the settings before enqueueing. The queue stores a
+snapshot of those settings. You can edit or delete the original file after
+submission. Retries, operator answers and review revisions reuse the snapshot.
+Keep secrets out of the manifest. The local status command shows the settings,
+and the daemon passes them to the supervisor as an argument.
+
+The supervisor uses the following rules when preparing the checkout.
+
+1. A submitted config replaces the entire `.daemon/services.yml` for that job.
+   Include all required tools and services in the submission.
+2. Without an explicit config, the supervisor uses `.daemon/services.yml` from
+   the recorded baseline if present. Older jobs keep this behavior.
+3. In either case the supervisor reads native `rust-toolchain.toml` and
+   `.bazelversion` pins from the recorded baseline. It checks for conflicts
+   before starting the worker. Each repository file must be a regular UTF-8
+   file of at most 8 KiB.
+
+The supervisor rejects a changed configuration for a retained checkout.
+Requeue an existing job to preserve its setup. To run with different settings,
+use a fresh checkout and state directory. Upgrade the API, daemon, supervisor
+and worker image together before submitting configured jobs.
+
+### Rust
+
+- `tools.rust.version` accepts a release such as `1.100.1` or `1.100`, or
+  `stable`, `beta` or `nightly`. Pin a full version for repeatable builds.
+  The worker uses the TOML channel when the manifest omits the version,
+  falling back to `stable` when only components are requested.
+- `tools.rust.components` supports `rustfmt` and `clippy`. Supply a version,
+  components, or both. The worker uses rustup with a minimal installation
+  plus the requested tools. Arbitrary install commands are unsupported.
+- A root `rust-toolchain.toml` works even without a manifest. The supported
+  `[toolchain]` fields are `channel` (required), `components` and `profile`.
+  The default profile includes both tools. Use `profile = "minimal"` for
+  explicit component selection. The worker combines both component lists
+  and rejects conflicting versions, custom paths and unsupported fields.
+
+Before starting Pi, the worker checks the selected compiler, Cargo and each
+requested tool. If any are missing it installs the toolchain into a private
+temporary rustup home inside the container and checks again. This requires
+network access to Rust distribution servers and counts against the worker
+timeout. Setup failures stop the job before any model calls. The installation
+lasts for that container only. Without either Rust declaration, the image's
+normal toolchain remains active.
+
+Rebuild both the supervisor and the worker image with
+`cargo build --locked --release -p linear-ticket-worker` and `./build-worker.sh`.
+The image includes rustfmt and Clippy for its bundled toolchain, so a job
+retaining a baseline without a manifest can use those tools after a rebuild.
+A new repository manifest only applies to jobs using that new baseline without a submitted config.
+
+### Node.js and SvelteKit
+
+For a SvelteKit project with a root npm lockfile, use the following manifest.
+
+```yaml
+version: 1
+tools:
+  node:
+    version: "22"
+    install: npm-ci
+```
+
+The worker selects Node 22 or 24 and verifies npm 12.2.3 on both versions
+before starting Pi. The selection applies to Pi skills and their checks.
+Omit `install` to verify Node and npm without changing dependencies.
+
+`install: npm-ci` runs `npm ci --include=dev --ignore-scripts --no-audit --no-fund`
+in the checkout before Pi starts. Each attempt uses the current `package.json`
+and `package-lock.json` and replaces the ignored `node_modules` directory.
+The worker rejects npm workspaces because cleanup can remove nested dependencies.
+It also rejects a root `npm-shrinkwrap.json`, which would override the lockfile.
+The worker refuses symlinked manifests, symlinked dependency directories,
+tracked dependencies and unignored dependency directories. Lifecycle scripts
+in the project and its dependencies are disabled. Include `node_modules/.bin/svelte-kit sync`
+in the project checks if they need generated types before the first build.
+Use project scripts for testing and building. Browser binaries for Playwright,
+environment files and deployment credentials are outside this setup.
+
+### C++ and Bazel
+
+Commit a root `.bazelversion` containing an exact release such as `8.4.2`,
+or declare it in the manifest.
+
+```yaml
+version: 1
+tools:
+  bazel:
+    version: "8.4.2"
+```
+
+Both pins must agree when present. The Linux worker selects GCC and G++ 14
+through `CC` and `CXX`, checks SDL2 and OpenGL development packages with
+`pkg-config`, and uses Bazelisk to download and verify the requested release.
+Preflight resolves Bazel outside the checkout and puts the verified binary
+first on Pi's `PATH` so project `.bazeliskrc` settings and launch wrappers
+cannot change the selection. Downloads require network access
+and count against the job timeout. Configure C++ flags and test targets in
+the project. Windows SDK and MSVC targets require a Windows build environment.
+
+### PostgreSQL
+
+To request a disposable PostgreSQL database, add `services` alongside
+`tools` or use this standalone manifest.
 
 ```yaml
 version: 1
@@ -65,10 +192,8 @@ services:
     allow_create_database: true
 ```
 
-The supervisor reads the file from the job's recorded base commit, not from
-changes made by the worker. Without `.daemon/services.yml`, the worker runs
-without a managed service. The earlier root-level `.pipeline-worker.yml` path
-is not read. Only this schema is supported; database names are lowercase
+Without a PostgreSQL declaration, the worker runs without a managed service.
+The earlier root-level `.pipeline-worker.yml` path is ignored. Database names are lowercase
 ASCII identifiers (up to 63 characters, with digits and underscores after the
 first letter) and must not be reserved names. `allow_create_database` defaults
 to `false`; set it to `true` for tests such as `#[sqlx::test]` that create their
@@ -328,6 +453,25 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs \
   -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
   -H 'Content-Type: application/json' \
   --data '{"repository":"OWNER/REPO","base":"main","ticket":"SA-124","source":"linear"}'
+```
+
+A web client can include an optional `config` object in the same request.
+The API accepts the settings directly and rejects file paths, invalid
+settings and explicit `null`. The entire submission body is limited to 4 KiB.
+
+```json
+{
+  "repository": "OWNER/REPO",
+  "base": "main",
+  "ticket": "SA-125",
+  "config": {
+    "version": 1,
+    "tools": { "node": { "version": "22", "install": "npm-ci" } },
+    "services": {
+      "postgres": { "type": "postgres", "version": 16, "database": "app_test" }
+    }
+  }
+}
 ```
 
 A successful request returns HTTP 202 with the persistent job ID and

@@ -104,7 +104,11 @@ fn run_skill_or_ask(
     outcome
 }
 
-pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
+pub fn execute(
+    design_model: &str,
+    implementation_model: &str,
+    tools: crate::tools::Tools,
+) -> Result<()> {
     let work = Path::new("/job");
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
@@ -118,6 +122,8 @@ pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
         capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
         "Checkout is on a different branch"
     );
+    // Keep temporary installations alive for both skills and final verification.
+    let _tools = crate::tools::provision(tools, &checkout).context("Worker tool provisioning failed before Delivery")?;
     let answer = staged(work, "operator-answer.md")?;
     let review = staged(work, "review-feedback.md")?;
     let requirements = staged(work, "requirements.md")?;

@@ -124,6 +124,7 @@ pub struct Unit<'a> {
     pub base: &'a str,
     pub source: &'a str,
     pub ticket: &'a str,
+    pub config: Option<pipeline_core::config::Config>,
 }
 
 pub fn execute(
@@ -133,7 +134,7 @@ pub fn execute(
     review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
-    let Unit { repository, base, source, ticket } = unit;
+    let Unit { repository, base, source, ticket, config } = unit;
     validate_inputs(repository, source, ticket)?;
     validate_base(base)?;
     let work_source = pipeline_core::source::lookup(source)?;
@@ -189,9 +190,10 @@ pub fn execute(
         branch,
         baseline: String::new(),
         requirements: requirements.clone(),
+        config,
     };
     prepare(&work, &remote, &mut job)?;
-    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline)?;
+    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
@@ -272,20 +274,22 @@ pub fn execute(
             &format!("REVIEW_MODEL_ROUTES={routes}"),
         ]);
     }
-    lock.prepare_service(service_spec)?;
+    lock.prepare_service(service_spec.postgres)?;
     lock.configure_worker(&mut command);
     lock.worker_may_be_running = true;
-    let status = command
-        .args([
-            "--mount",
-            &format!("type=bind,src={},dst=/job", work.display()),
-            &image,
-            "worker",
-            design_model,
-            implementation_model,
-        ])
-        .status()
-        .context("Starting docker")?;
+    command.args([
+        "--mount",
+        &format!("type=bind,src={},dst=/job", work.display()),
+        &image,
+        "worker",
+        design_model,
+        implementation_model,
+    ]);
+    // Older worker images reject the extra argument instead of silently skipping provisioning.
+    if !service_spec.tools.is_empty() {
+        command.arg(serde_json::to_string(&service_spec.tools)?);
+    }
+    let status = command.status().context("Starting docker")?;
     if lock.worker_exited(status)? {
         let question = read_input_request(&work.join("repo"))?
             .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());
@@ -489,6 +493,20 @@ mod service_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_checkout_rejects_changed_worker_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = Job {
+            repository: "owner/repo".into(), base: "main".into(), ticket: "SA-733".into(),
+            branch: "ticket-worker/sa-733".into(), baseline: "a".repeat(40), requirements: None,
+            config: Some(pipeline_core::config::parse("version: 1\ntools: {node: {version: '22'}}").unwrap()),
+        };
+        fs::write(dir.path().join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        prepare(dir.path(), "", &mut job).unwrap();
+        job.config = None;
+        assert!(prepare(dir.path(), "", &mut job).unwrap_err().to_string().contains("differs"));
+    }
 
     fn git_in(directory: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
