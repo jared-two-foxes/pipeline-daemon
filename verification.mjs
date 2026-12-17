@@ -1,6 +1,7 @@
 // Bridge to delivery-pipeline's evidence verification. Scheduling and publication live in Rust.
 import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
+import { ledgerCheckpoints } from './src/lib/verification/checkpoints.mjs';
 import { readFeatureEvidence } from './src/lib/evidence/store.mjs';
 import { featurePreconditions } from './src/tools/feature-validation/feature.mjs';
 import { scaffoldFeatureOrNull } from './src/tools/scaffold/adapter.mjs';
@@ -10,6 +11,11 @@ const cwd = process.cwd();
 const feature = await scaffoldFeatureOrNull(cwd, ticket);
 if (operation === 'state') {
   console.log(JSON.stringify(feature));
+} else if (operation === 'last-checkpoint') {
+  if (feature?.branch === branch && feature.base === baseline) {
+    const commit = ledgerCheckpoints(feature).at(-1)?.commit;
+    if (commit) console.log(commit);
+  }
 } else if (operation === 'verify') {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const validation = feature?.validation;

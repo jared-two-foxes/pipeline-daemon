@@ -192,7 +192,10 @@ pub fn execute(
         requirements: requirements.clone(),
         config,
     };
+    pipeline_core::diagnostics::Stage::Checkout.report();
     prepare(&work, &remote, &mut job)?;
+    eprintln!("pipeline-checkpoint checkout prepared");
+    pipeline_core::diagnostics::Stage::Provisioning.report();
     let service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
@@ -295,6 +298,7 @@ pub fn execute(
             .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());
         return Err(NeedsInput(question).into());
     }
+    pipeline_core::diagnostics::Stage::Verification.report();
     let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
     ensure!(
         checked.ticket == ticket
@@ -370,7 +374,9 @@ fn check_bundle(
         "Bundle head mismatch"
     );
     run(git(directory).args(["merge-base", "--is-ancestor", &job.baseline, &checked.head]))?;
+    eprintln!("pipeline-checkpoint bundle checked");
     if publish {
+        pipeline_core::diagnostics::Stage::Publication.report();
         publish_draft(directory, job, checked, remote, &reference)?;
     }
     Ok(())

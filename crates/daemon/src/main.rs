@@ -6,6 +6,7 @@ mod github;
 mod notify;
 
 use pipeline_core::{
+    diagnostics::{Stage, Trace},
     input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
@@ -13,7 +14,7 @@ use pipeline_core::{
 use std::{
     collections::HashMap,
     env,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -55,9 +56,42 @@ fn worker_binary() -> PathBuf {
     PathBuf::from("linear-ticket-worker")
 }
 
+// Forward both pipes concurrently, including binary or oversized output.
+// Limit inspection to complete lines large enough for an escaped input request.
+fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl FnMut(&str)) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    const LIMIT: usize = 64 * 1024;
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
+            // Shutdown stops new dispatches but the current worker still needs its pipe.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let _ = writer.write_all(bytes);
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            line.extend_from_slice(&part[..part.len().min(LIMIT - line.len())]);
+            if part.ends_with(b"\n") {
+                if line.len() < LIMIT {
+                    inspect(String::from_utf8_lossy(&line).trim_end());
+                }
+                line.clear();
+            }
+        }
+        let count = bytes.len();
+        reader.consume(count);
+    }
+    if !line.is_empty() && line.len() < LIMIT {
+        inspect(&String::from_utf8_lossy(&line));
+    }
+}
+
 /// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
 /// log, and the worker's input request marker is captured from it.
-fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
+fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (State, String) {
+    trace.start(Stage::Startup);
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
@@ -75,6 +109,7 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     command
         .process_group(0)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(answer) = &job.answer {
         command.env(ANSWER_ENV, answer);
@@ -87,20 +122,26 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
         Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
     };
     let stderr = child.stderr.take().expect("stderr is piped");
-    let forwarder = thread::spawn(move || {
-        let mut question = None;
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
-                if let Ok(text) = serde_json::from_str::<String>(encoded) {
-                    question = Some(text);
-                }
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let output = thread::spawn(move || {
+        let mut hints = Trace::default();
+        forward(stdout, std::io::stdout(), |line| hints.hint(line));
+        hints
+    });
+    let mut question = None;
+    forward(stderr, std::io::stderr(), |line| {
+        if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
+            if let Ok(text) = serde_json::from_str::<String>(encoded) {
+                question = Some(text);
             }
-            eprintln!("{line}");
+        } else {
+            trace.observe(line);
         }
-        question
     });
     let status = child.wait();
-    let question = forwarder.join().ok().flatten();
+    if let Ok(hints) = output.join() {
+        trace.merge_output(hints);
+    }
     match status {
         Ok(status) if status.success() => (State::Done, status.to_string()),
         Ok(status) if status.code() == Some(NEEDS_INPUT_EXIT) => (
@@ -242,7 +283,8 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         }
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            let (mut state, mut detail) = dispatch(&worker, &job, publish);
+            let mut trace = Trace::default();
+            let (mut state, mut detail) = dispatch(&worker, &job, publish, &mut trace);
             let mut pull_number = None;
             if state == State::Done {
                 match pull_request_for(&job) {
@@ -255,7 +297,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
                     Err(error) => eprintln!("Job {}: looking up the pull request failed: {error:#}", job.id),
                 }
             }
-            queue.record_outcome(job.id, state, detail.clone(), pull_number)?;
+            detail = queue.record_attempt(job.id, state, detail, pull_number, trace)?;
             if state == State::AwaitingInput {
                 eprintln!("Job {} is awaiting input: {detail}", job.id);
                 eprintln!("Answer with: pipeline-daemon answer {} TEXT", job.id);
@@ -373,4 +415,30 @@ fn main() {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn forwarding_preserves_partial_input_requests_across_interrupts() {
+    use std::io::{self, ErrorKind, Read};
+
+    struct InterruptedReader(u8);
+    impl Read for InterruptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => (&b"needs-in"[..]).read(buf),
+                2 | 3 => Err(ErrorKind::Interrupted.into()),
+                4 => (&b"put: \"Which tenant?\"\nfinished\n"[..]).read(buf),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    let mut output = Vec::new();
+    let mut lines = Vec::new();
+    forward(InterruptedReader(0), &mut output, |line| {
+        lines.push(line.to_owned())
+    });
+    assert_eq!(output, b"needs-input: \"Which tenant?\"\nfinished\n");
+    assert_eq!(lines, ["needs-input: \"Which tenant?\"", "finished"]);
 }

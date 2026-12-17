@@ -1,6 +1,7 @@
 //! The persistent job queue. The daemon, the REST API, and the CLI all share this state through
 //! `PIPELINE_DAEMON_STATE/queue.json`, guarded by a file lock.
 
+use crate::diagnostics::{Attempt, Trace};
 use crate::feedback::{render, FeedbackItem, MAX_FEEDBACK_BYTES};
 use crate::validate::{validate_base, validate_inputs};
 use anyhow::{bail, ensure, Context, Result};
@@ -51,6 +52,8 @@ pub struct Job {
     pub config: Option<crate::config::Config>,
     pub state: State,
     pub attempts: u64,
+    #[serde(default)]
+    pub attempt_history: Vec<Attempt>,
     pub detail: Option<String>,
     /// Operator answer to the most recent question, passed to every later attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +220,7 @@ pub struct JobStatus {
     pub pull_number: Option<u64>,
     pub revisions: u64,
     pub revision_pending: bool,
+    pub last_attempt: Option<Attempt>,
 }
 
 impl From<&Job> for JobStatus {
@@ -230,6 +234,7 @@ impl From<&Job> for JobStatus {
             kind: job.kind,
             state: job.state,
             attempts: job.attempts,
+            last_attempt: job.attempt_history.last().cloned(),
             detail: job.detail.clone(),
             pull_number: job.pull_number,
             revisions: job.revisions,
@@ -423,6 +428,7 @@ impl Queue {
                 config,
                 state: State::Queued,
                 attempts: 0,
+                attempt_history: Vec::new(),
                 detail: None,
                 answer: None,
                 kind: JobKind::Ticket,
@@ -516,6 +522,7 @@ impl Queue {
                 .collect();
             for job in state.jobs.iter_mut().filter(|job| job.state == State::Running) {
                 job.state = State::Blocked;
+                job.attempt_history.push(Trace::default().finish(job.attempts, State::Blocked, "daemon interrupted during dispatch, stage unknown", job.id));
                 job.detail = Some("Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing.".into());
             }
             for id in interrupted {
@@ -543,12 +550,21 @@ impl Queue {
 
     /// Records the result of a dispatched job. The job must still be running.
     pub fn record_outcome(&self, id: u64, state: State, detail: String, pull_number: Option<u64>) -> Result<()> {
+        self.record_attempt(id, state, detail, pull_number, Trace::default()).map(drop)
+    }
+
+    /// Commit the log and outcome together and return the same detail shown by status.
+    pub fn record_attempt(
+        &self, id: u64, state: State, detail: String, pull_number: Option<u64>, trace: Trace,
+    ) -> Result<String> {
         self.access(true, |jobs| {
             let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
                 .context("Running job is missing from the queue")?;
             ensure!(entry.state == State::Running, "Job is no longer running");
+            let attempt = trace.finish(entry.attempts, state, &detail, id);
             entry.state = state;
-            entry.detail = Some(detail);
+            entry.detail = Some(if state == State::Blocked { attempt.reason.clone() } else { detail });
+            entry.attempt_history.push(attempt);
             if let Some(number) = pull_number {
                 entry.pull_number = Some(number);
             }
@@ -566,9 +582,9 @@ impl Queue {
                 _ => None,
             };
             if let Some(kind) = kind {
-                emit(jobs, id, kind, event_detail);
+                emit(jobs, id, kind, event_detail.clone());
             }
-            Ok(())
+            Ok(event_detail)
         })
     }
 
@@ -706,6 +722,7 @@ mod tests {
             config: None,
             state,
             attempts: 1,
+            attempt_history: Vec::new(),
             detail: Some("Which branch?".into()),
             answer: answer.map(str::to_owned),
             kind: JobKind::Ticket,
@@ -757,6 +774,21 @@ mod tests {
         let (_directory, queue) = queue_with(State::Queued, Some("secret answer"));
         let view = serde_json::to_string(&queue.statuses(None).unwrap()).unwrap();
         assert!(!view.contains("secret answer"));
+    }
+
+    #[test]
+    fn interrupted_dispatch_is_recorded_once_and_visible_in_api_status() {
+        let (_directory, queue) = queue_with(State::Running, Some("private answer"));
+        queue.recover_interrupted().unwrap();
+        queue.recover_interrupted().unwrap();
+        let job = stored(&queue);
+        assert_eq!(job.attempt_history.len(), 1);
+        let view = serde_json::to_value(queue.statuses(Some(1)).unwrap()).unwrap();
+        let last = &view[0]["last_attempt"];
+        assert_eq!(last["stage"], "unknown");
+        assert_eq!(last["outcome"], "blocked");
+        assert!(last["reason"].as_str().unwrap().contains("interrupted"));
+        assert!(!view.to_string().contains("private answer"));
     }
 
     #[test]
