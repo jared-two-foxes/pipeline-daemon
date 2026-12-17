@@ -1,10 +1,10 @@
-// Run against the patched delivery package in the image. With no checkpoint
+// Run against the pinned delivery package in the image. With no checkpoint
 // or valid receipt these probes must stop before any source operations.
 import assert from 'node:assert/strict';
 import { executeAndCheckpoint } from './src/tools/execute-and-review/delivery.mjs';
 
 async function precheck(args) {
-  const result = await executeAndCheckpoint(args, { directory: '/tmp' }, { issueWorkflowOnly: true });
+  const result = await executeAndCheckpoint(args, { directory: process.cwd() }, { issueWorkflowOnly: true });
   assert.equal(result.status, 'BLOCKED');
   return result.reason;
 }
@@ -12,5 +12,5 @@ async function precheck(args) {
 assert.equal(await precheck({}), 'AUTOMATIC_CHECKPOINT_CONTEXT');
 assert.equal(await precheck({ previousAttempt: '', issueHandoffRef: ' ' }), 'AUTOMATIC_CHECKPOINT_CONTEXT');
 assert.equal(await precheck({ previousAttempt: '', issueHandoffRef: 'invalid' }), 'CONTINUATION_HANDOFF_INVALID');
-assert.equal(await precheck({ previousAttempt: 'invalid', issueHandoffRef: '' }), 'CONTINUATION_CONTEXT_INVALID');
+assert.equal(await precheck({ previousAttempt: 'invalid', issueHandoffRef: '' }), 'CONTINUATION_RECEIPT_MALFORMED');
 assert.equal(await precheck({ previousAttempt: 'receipt', issueHandoffRef: 'handoff' }), 'CONTINUATION_INPUT_CONFLICT');

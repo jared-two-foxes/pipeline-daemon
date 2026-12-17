@@ -8,7 +8,7 @@ RUN cargo build --locked --release -p linear-ticket-worker \
  && cargo install --locked --git https://github.com/jared-two-foxes/review.git review-cli
 
 FROM node:24-bookworm
-ARG DELIVERY_REV=1b1c466fbd9fe4dfaeedbeb0bbb7e6e6ba2946ae
+ARG DELIVERY_REV=c871811cd0ac77152dcd7b6f0faa9ab7fc33e253
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3-venv \
  && rm -rf /var/lib/apt/lists/* \
@@ -26,12 +26,11 @@ ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     PI_DELIVERY_MCP_SERVER=/opt/delivery/mcp/start.mjs \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
-COPY verification.mjs review-escalation.patch continuation-input.patch worker/continuation-smoke.mjs ./
+COPY verification.mjs worker/continuation-smoke.mjs ./
 COPY worker/scaffold-launcher.py worker/scaffold-smoke.py /opt/worker/
 # The worker copies this agent directory to /tmp. pi install would save ../delivery.
 RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
  && install -m 0755 /opt/worker/scaffold-launcher.py /opt/scaffold/bin/scaffold \
- && git apply review-escalation.patch continuation-input.patch \
  && npm ci --include=peer \
  && npm install --no-save --package-lock=false @sinclair/typebox@0.34 \
  && node mcp/start.mjs --check \
