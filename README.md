@@ -11,6 +11,8 @@ docker build -t linear-ticket-worker .
 cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123 PROVIDER/MODEL
 ```
 
+Before either skill runs, the worker waits up to 60 seconds for Pi to expose `mcp__delivery__scaffold_tasks` from `/opt/delivery/mcp/start.mjs`. If registration times out, the worker exits with an error before sending the prompt. Check the worker log for Pi extension and MCP startup errors.
+
 For Linear work, export a read-only `LINEAR_API_KEY`. Export the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
 
 ### Choose the models
