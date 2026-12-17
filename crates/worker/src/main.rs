@@ -5,6 +5,7 @@ mod rust_tools;
 mod service_manifest;
 mod service_runtime;
 mod supervisor;
+mod tools;
 mod worker;
 
 use anyhow::{bail, Context, Result};
@@ -82,11 +83,11 @@ fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, design, implementation] if mode == "worker" => {
-            worker::execute(design, implementation, None)
+            worker::execute(design, implementation, tools::Tools::default())
         }
         [mode, design, implementation, tools] if mode == "worker" => {
-            let rust = serde_json::from_str::<rust_tools::RustSpec>(tools)?.validate()?;
-            worker::execute(design, implementation, Some(rust))
+            let spec = serde_json::from_str::<tools::Tools>(tools)?.validate()?;
+            worker::execute(design, implementation, spec)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;

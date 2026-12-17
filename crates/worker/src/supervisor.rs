@@ -284,8 +284,8 @@ pub fn execute(
         implementation_model,
     ]);
     // Older worker images reject the extra argument instead of silently skipping provisioning.
-    if let Some(rust) = service_spec.rust {
-        command.arg(serde_json::to_string(&rust)?);
+    if !service_spec.tools.is_empty() {
+        command.arg(serde_json::to_string(&service_spec.tools)?);
     }
     let status = command.status().context("Starting docker")?;
     if lock.worker_exited(status)? {

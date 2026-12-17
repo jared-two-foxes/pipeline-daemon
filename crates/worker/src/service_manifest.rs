@@ -1,6 +1,6 @@
 //! Read the optional worker manifest from the recorded baseline, never the worktree.
 
-use crate::{capture, git, rust_tools::RustSpec, sha};
+use crate::{capture, git, rust_tools::RustSpec, sha, tools::{Bazel, Tools}};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -32,16 +32,10 @@ struct Manifest {
     tools: Option<Tools>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tools {
-    rust: RustSpec,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct WorkerSpec {
     pub(crate) postgres: Option<PostgresSpec>,
-    pub(crate) rust: Option<RustSpec>,
+    pub(crate) tools: Tools,
 }
 
 #[derive(Deserialize)]
@@ -64,7 +58,13 @@ pub(crate) fn load(checkout: &Path, baseline: &str) -> Result<WorkerSpec> {
     let mut spec = baseline_file(checkout, baseline, PATH)?
         .map(|text| parse(&text)).transpose()?.unwrap_or_default();
     if let Some(text) = baseline_file(checkout, baseline, "rust-toolchain.toml")? {
-        spec.rust = Some(RustSpec::from_toolchain(&text, spec.rust)?);
+        spec.tools.rust = Some(RustSpec::from_toolchain(&text, spec.tools.rust)?);
+    }
+    if let Some(pin) = baseline_file(checkout, baseline, ".bazelversion")? {
+        let version = pin.trim();
+        ensure!(spec.tools.bazel.as_ref().is_none_or(|b| b.version == version),
+            "Conflicting Bazel versions in .daemon/services.yml and .bazelversion");
+        spec.tools.bazel = Some(Bazel::new(version)?);
     }
     Ok(spec)
 }
@@ -154,7 +154,7 @@ fn parse(text: &str) -> Result<WorkerSpec> {
         "{PATH} requires version 1 and services or tools");
     Ok(WorkerSpec {
         postgres: services.map(|s| validate_postgres(s.postgres)).transpose()?,
-        rust: tools.map(|t| t.rust.validate()).transpose()?,
+        tools: tools.map(Tools::validate).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -226,12 +226,12 @@ mod tests {
         assert!(only.postgres.is_none());
         let combined = parse(&format!("{VALID}{tools}")).unwrap();
         assert_eq!(combined.postgres.unwrap().database, "ordna_test");
-        for request in [only.rust, combined.rust] {
+        for request in [only.tools.rust, combined.tools.rust] {
             let json = serde_json::to_value(request.unwrap()).unwrap();
             assert_eq!(json["version"], "1.100.1");
             assert_eq!(json["components"], serde_json::json!(["rustfmt", "clippy"]));
         }
-        assert!(parse(VALID).unwrap().rust.is_none());
+        assert!(parse(VALID).unwrap().tools.rust.is_none());
     }
 
     #[test]
@@ -245,9 +245,9 @@ mod tests {
         let combined = commit(repo);
         fs::write(&file, "[toolchain]\nchannel = 'beta'").unwrap();
         fs::write(repo.join(PATH), "invalid").unwrap();
-        let single = serde_json::to_value(load(repo, &standalone).unwrap().rust).unwrap();
+        let single = serde_json::to_value(load(repo, &standalone).unwrap().tools.rust).unwrap();
         assert_eq!(single["components"], serde_json::json!(["clippy"]));
-        let both = serde_json::to_value(load(repo, &combined).unwrap().rust).unwrap();
+        let both = serde_json::to_value(load(repo, &combined).unwrap().tools.rust).unwrap();
         assert_eq!(both["version"], "1.100.1");
         assert_eq!(both["components"], serde_json::json!(["rustfmt", "clippy"]));
         fs::write(repo.join(PATH), "version: 1\ntools:\n  rust:\n    version: stable").unwrap();
@@ -267,6 +267,56 @@ mod tests {
         assert!(parse("version: 1").is_err());
         assert!(parse("version: 1\ntools:\n  rust: [stable]").is_err());
         assert!(RustSpec::from_toolchain("[toolchain]\npath = '/tmp/custom'", None).is_err());
+    }
+
+    #[test]
+    fn combines_node_bazel_rust_and_postgres() {
+        let config = format!("{VALID}tools:
+  node:
+    version: '22'
+    install: npm-ci
+  bazel:
+    version: '8.4.2'
+  rust:
+    components: [rustfmt]");
+        let spec = parse(&config).unwrap();
+        assert!(spec.postgres.is_some());
+        let wire = serde_json::to_string(&spec.tools).unwrap();
+        let worker = serde_json::from_str::<Tools>(&wire).unwrap().validate().unwrap();
+        let received = serde_json::to_value(worker).unwrap();
+        assert_eq!(received["node"]["version"], "22");
+        assert_eq!(received["node"]["install"], "npm-ci");
+        assert_eq!(received["bazel"]["version"], "8.4.2");
+        assert_eq!(received["rust"]["components"][0], "rustfmt");
+        assert!(parse("version: 1\ntools:\n  node:\n    version: 24").unwrap().postgres.is_none());
+        assert!(parse(VALID).unwrap().tools.is_empty());
+    }
+
+    #[test]
+    fn bazel_pin_comes_from_the_recorded_baseline() {
+        let root = repo();
+        let repo = root.path();
+        let file = repo.join(".bazelversion");
+        fs::write(&file, "8.4.2\n").unwrap();
+        let initial = commit(repo);
+        fs::write(&file, "8.5.0").unwrap();
+        assert_eq!(load(repo, &initial).unwrap().tools.bazel.unwrap().version, "8.4.2");
+        fs::write(repo.join(PATH), "version: 1\ntools:\n  bazel:\n    version: 8.4.2").unwrap();
+        assert!(load(repo, &commit(repo)).unwrap_err().to_string().contains("Conflicting"));
+        fs::write(&file, "8.4.2").unwrap();
+        assert!(load(repo, &commit(repo)).is_ok());
+    }
+
+    #[test]
+    fn rejects_unsupported_node_installers_and_bazel_selectors() {
+        for tool in [
+            "node: {version: 20}", "node: {version: 22, install: 'npm run build'}",
+            "bazel: {version: latest}", "bazel: {version: '../bazel'}",
+            "bazel: {version: '8.4.2;echo'}", "bazel: {version: 8.4.2, wrapper: true}",
+        ] {
+            assert!(parse(&format!("version: 1\ntools:\n  {tool}")).is_err(), "{tool}");
+        }
+        assert!(parse("version: 1\ntools: {}").is_err());
     }
 
     #[test]

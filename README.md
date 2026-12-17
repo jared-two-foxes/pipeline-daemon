@@ -64,7 +64,7 @@ tools:
     components: [rustfmt]
 ```
 
-The supervisor reads the manifest and any root `rust-toolchain.toml` from
+The supervisor reads the manifest, `rust-toolchain.toml` and `.bazelversion` from
 the job's recorded base commit. Each must be a regular UTF-8 file of at most
 8 KiB. Changes in the worktree cannot change the worker's setup.
 
@@ -96,6 +96,51 @@ Rebuild both the supervisor and the worker image with
 The image includes rustfmt and Clippy for its bundled toolchain, so a job
 retaining a baseline without a manifest can use those tools after a rebuild.
 A new manifest on the base branch only applies to jobs using that new baseline.
+
+### Node.js and SvelteKit
+
+For a SvelteKit project with a root npm lockfile, use the following manifest.
+
+```yaml
+version: 1
+tools:
+  node:
+    version: "22"
+    install: npm-ci
+```
+
+The worker selects Node 22 with npm 10 or the image's default Node 24 with
+its bundled npm. The selection applies to both Pi skills and their checks.
+Omit `install` to verify Node and npm without changing dependencies.
+
+`install: npm-ci` runs `npm ci --include=dev --ignore-scripts --no-audit --no-fund`
+in the checkout before Pi starts. Each attempt uses the current `package.json`
+and `package-lock.json` and replaces the ignored `node_modules` directory.
+The worker refuses symlinked manifests, symlinked dependency directories,
+tracked dependencies and unignored dependency directories. Lifecycle scripts
+such as `prepare` are disabled. Include `node_modules/.bin/svelte-kit sync`
+in the project checks if they need generated types before the first build.
+Use project scripts for testing and building. Browser binaries for Playwright,
+environment files and deployment credentials are outside this setup.
+
+### C++ and Bazel
+
+Commit a root `.bazelversion` containing an exact release such as `8.4.2`,
+or declare it in the manifest.
+
+```yaml
+version: 1
+tools:
+  bazel:
+    version: "8.4.2"
+```
+
+Both pins must agree when present. The Linux worker selects GCC and G++ 14
+through `CC` and `CXX`, checks SDL2 and OpenGL development packages with
+`pkg-config`, and uses Bazelisk to download and verify the requested release.
+Bazelisk skips repository launch wrappers. Downloads require network access
+and count against the job timeout. Configure C++ flags and test targets in
+the project. Windows SDK and MSVC targets require a Windows build environment.
 
 ### PostgreSQL
 

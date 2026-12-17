@@ -107,19 +107,11 @@ fn run_skill_or_ask(
 pub fn execute(
     design_model: &str,
     implementation_model: &str,
-    rust: Option<crate::rust_tools::RustSpec>,
+    tools: crate::tools::Tools,
 ) -> Result<()> {
     let work = Path::new("/job");
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
-    // Keep a private installation alive through both skills and final verification.
-    let _rust_home = if let Some(spec) = rust {
-        let home = spec.provision().context("Worker Rust tool provisioning failed before Delivery")?;
-        spec.activate(home.as_ref().map(|dir| dir.path()));
-        home
-    } else {
-        None
-    };
     let agent = tempfile::tempdir()?;
     run(Command::new("cp")
         .args(["-R", "/opt/pi-agent/."])
@@ -130,6 +122,8 @@ pub fn execute(
         capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
         "Checkout is on a different branch"
     );
+    // Keep temporary installations alive for both skills and final verification.
+    let _tools = tools.provision(&checkout).context("Worker tool provisioning failed before Delivery")?;
     let answer = staged(work, "operator-answer.md")?;
     let review = staged(work, "review-feedback.md")?;
     let requirements = staged(work, "requirements.md")?;
