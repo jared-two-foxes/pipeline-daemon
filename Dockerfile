@@ -23,10 +23,12 @@ COPY --from=tools /usr/local/rustup /usr/local/rustup
 COPY --from=tools /build/target/release/linear-ticket-worker /usr/local/bin/linear-ticket-worker
 ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     RUSTUP_HOME=/usr/local/rustup \
+    PI_DELIVERY_MCP_SERVER=/opt/delivery/mcp/start.mjs \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
 COPY verification.mjs review-escalation.patch ./
 COPY worker/scaffold-launcher.py worker/scaffold-smoke.py /opt/worker/
+# The worker copies this agent directory to /tmp. pi install would save ../delivery.
 RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
  && install -m 0755 /opt/worker/scaffold-launcher.py /opt/scaffold/bin/scaffold \
  && git apply review-escalation.patch \
@@ -34,6 +36,8 @@ RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
  && npm install --no-save --package-lock=false @sinclair/typebox@0.34 \
  && node mcp/start.mjs --check \
  && /opt/scaffold/bin/python /opt/worker/scaffold-smoke.py \
- && pi install /opt/delivery \
+ && mkdir -p /opt/pi-agent \
+ && echo '{"packages":["/opt/delivery"]}' > /opt/pi-agent/settings.json \
  && chmod -R a+rX /opt/pi-agent
+COPY worker/delivery-ready.js /opt/pi-agent/extensions/delivery-ready.js
 ENTRYPOINT ["/usr/local/bin/linear-ticket-worker"]
