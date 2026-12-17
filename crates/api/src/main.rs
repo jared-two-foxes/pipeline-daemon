@@ -103,7 +103,9 @@ struct FeedbackSubmission {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AnswerSubmission {
+    decision_id: Option<u64>,
     answer: String,
 }
 
@@ -125,6 +127,19 @@ async fn requeue_job(State(server): State<Arc<Server>>, Path(id): Path<u64>, hea
             eprintln!("Requeue task failed: {error:?}");
             response(StatusCode::INTERNAL_SERVER_ERROR, "Could not requeue the job")
         }
+    }
+}
+
+async fn job_decisions(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.jobs(Some(id))).await {
+        Ok(Ok(mut jobs)) => match jobs.pop() {
+            Some(job) => ([("cache-control", "no-store")], Json(job.decisions)).into_response(),
+            None => response(StatusCode::NOT_FOUND, "No job has that ID"),
+        },
+        _ => response(StatusCode::INTERNAL_SERVER_ERROR, "Could not read decision history"),
     }
 }
 
@@ -246,13 +261,14 @@ async fn answer_job(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        server.queue.answer(id, &submission.answer)
+        server.queue.answer_decision(id, submission.decision_id, &submission.answer)
     })
     .await
     {
         Ok(Ok(())) => Json(json!({ "id": id, "state": "queued" })).into_response(),
         Ok(Err(error)) => match error.downcast_ref::<AnswerError>() {
             Some(AnswerError::NotFound) => response(StatusCode::NOT_FOUND, "No job has that ID"),
+            Some(AnswerError::Stale) => response(StatusCode::CONFLICT, "Outstanding question changed"),
             Some(AnswerError::NotAwaiting) => {
                 response(StatusCode::CONFLICT, "Only a job awaiting input can be answered")
             }
@@ -392,6 +408,7 @@ fn serve() -> Result<()> {
         let routes = Router::new()
             .route("/v1/jobs", get(list_jobs).post(submit))
             .route("/v1/jobs/{id}", get(show_job))
+            .route("/v1/jobs/{id}/decisions", get(job_decisions))
             .route("/v1/jobs/{id}/answer", post(answer_job))
             .route("/v1/jobs/{id}/feedback", get(job_feedback).post(feedback_job))
             .route("/v1/jobs/{id}/requeue", post(requeue_job))

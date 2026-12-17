@@ -7,6 +7,7 @@ mod notify;
 
 use pipeline_core::{
     diagnostics::{Stage, Trace},
+    decisions::{token, Dispatch, ACK_PREFIX},
     input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
@@ -90,7 +91,7 @@ fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl
 
 /// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
 /// log, and the worker's input request marker is captured from it.
-fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (State, String) {
+fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (State, String) {
     trace.start(Stage::Startup);
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
@@ -111,8 +112,17 @@ fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (Stat
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(answer) = &job.answer {
-        command.env(ANSWER_ENV, answer);
+    command.env_remove(ANSWER_ENV);
+    let mut input = None;
+    let mut pending = job.pending_ids();
+    let mut nonce = String::new();
+    if !pending.is_empty() {
+        let (Ok(secret), Ok(payload)) = (token(), job.pending()) else {
+            return (State::Blocked, "Could not prepare operator decisions".into());
+        };
+        nonce = secret;
+        input = Some(Dispatch { nonce: nonce.clone(), pending: payload });
+        command.arg("--decisions").stdin(Stdio::piped());
     }
     if !job.feedback.is_empty() {
         command.env(REVIEW_ENV, render(&job.feedback));
@@ -121,6 +131,10 @@ fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (Stat
         Ok(child) => child,
         Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
     };
+    let sender = input.map(|payload| {
+        let stdin = child.stdin.take().expect("piped decision input");
+        thread::spawn(move || serde_json::to_writer(stdin, &payload))
+    });
     let stderr = child.stderr.take().expect("stderr is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let output = thread::spawn(move || {
@@ -130,7 +144,15 @@ fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (Stat
     });
     let mut question = None;
     forward(stderr, std::io::stderr(), |line| {
-        if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
+        if let Some(ack) = line.strip_prefix(ACK_PREFIX) {
+            let Some((proof, value)) = ack.split_once(' ') else { return };
+            let Ok(id) = value.parse::<u64>() else { return };
+            if nonce.is_empty() || proof != nonce || !pending.contains(&id) { return; }
+            match queue.acknowledge(job.id, job.attempts, &[id]) {
+                Ok(()) => pending.retain(|value| *value != id),
+                Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),
+            }
+        } else if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
             if let Ok(text) = serde_json::from_str::<String>(encoded) {
                 question = Some(text);
             }
@@ -139,10 +161,15 @@ fn dispatch(worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (Stat
         }
     });
     let status = child.wait();
+    if sender.is_some_and(|writer| !matches!(writer.join(), Ok(Ok(())))) {
+        eprintln!("Decision delivery pipe closed before dispatch finished");
+    }
     if let Ok(hints) = output.join() {
         trace.merge_output(hints);
     }
     match status {
+        Ok(status) if status.success() && !pending.is_empty() =>
+            (State::Blocked, "Worker did not acknowledge all pending decisions".into()),
         Ok(status) if status.success() => (State::Done, status.to_string()),
         Ok(status) if status.code() == Some(NEEDS_INPUT_EXIT) => (
             State::AwaitingInput,
@@ -284,7 +311,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
         if let Some(job) = queue.claim()? {
             eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
             let mut trace = Trace::default();
-            let (mut state, mut detail) = dispatch(&worker, &job, publish, &mut trace);
+            let (mut state, mut detail) = dispatch(queue, &worker, &job, publish, &mut trace);
             let mut pull_number = None;
             if state == State::Done {
                 match pull_request_for(&job) {
@@ -389,7 +416,24 @@ fn run_cli() -> Result<()> {
         }
         [action, rest @ ..] if action == "status" && rest.len() <= 1 => {
             let id = rest.first().map(|value| value.parse::<u64>()).transpose()?;
-            println!("{}", serde_json::to_string_pretty(&queue.jobs(id)?)?);
+            let rows = queue.jobs(id)?.into_iter().map(|job| {
+                let mut row = serde_json::to_value(pipeline_core::queue::JobStatus::from(&job))?;
+                row["attempt_history"] = serde_json::to_value(job.attempt_history)?;
+                if !job.feedback.is_empty() { row["feedback"] = serde_json::to_value(job.feedback)?; }
+                if !job.handled_reviews.is_empty() { row["handled_reviews"] = serde_json::to_value(job.handled_reviews)?; }
+                if let Some(config) = job.config { row["config"] = serde_json::to_value(config)?; }
+                Ok(row)
+            }).collect::<Result<Vec<_>>>()?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        [action, id] if action == "decisions" => {
+            let job = queue.jobs(Some(id.parse()?))?.pop().context("No job has that ID")?;
+            println!("{}", serde_json::to_string_pretty(&job.decisions)?);
+        }
+        [action, id, decision, text] if action == "answer" => {
+            let id = id.parse()?;
+            queue.answer_decision(id, Some(decision.parse()?), text)?;
+            println!("Job {id} requeued with the answer");
         }
         [action, id, text] if action == "answer" => {
             let id: u64 = id.parse()?;
@@ -405,7 +449,7 @@ fn run_cli() -> Result<()> {
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

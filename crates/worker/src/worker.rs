@@ -1,3 +1,4 @@
+use crate::decisions::Decisions;
 use crate::{capture, git, Checked, Job};
 use pipeline_core::{input::{read_input_request, NeedsInput}, process::run};
 use anyhow::{ensure, Context, Result};
@@ -121,7 +122,9 @@ pub fn execute(
     design_model: &str,
     implementation_model: &str,
     tools: crate::tools::Tools,
+    dispatch: pipeline_core::decisions::Dispatch,
 ) -> Result<()> {
+    let mut decisions = Decisions(dispatch);
     let work = Path::new("/job");
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
@@ -148,6 +151,7 @@ pub fn execute(
     } else {
         "Prepare or resume the design using the read-only Linear integration."
     };
+    decisions.reconcile(&checkout, &job)?;
     let mut feature = read_feature(&checkout, &job.ticket)?;
     if let Some(existing) = &feature {
         ensure!(
@@ -164,14 +168,17 @@ pub fn execute(
         .as_ref()
         .is_none_or(|state| state.workflow.phase == "design")
     {
-        run_skill_or_ask(
+        let planning = run_skill_or_ask(
             &checkout,
             &job,
             design_model,
             "init-feature",
             design_objective,
-            &notes,
-        )?;
+            &decisions.prompt(&notes)?,
+        );
+        let acknowledged = decisions.reconcile(&checkout, &job);
+        planning?;
+        acknowledged?;
         feature = read_feature(&checkout, &job.ticket)?;
     }
     let feature = feature.filter(|state| {
@@ -184,7 +191,7 @@ pub fn execute(
     };
     eprintln!("pipeline-checkpoint design prepared");
     // A revision always runs the skill: validation from before the new commits no longer applies.
-    if review.is_some()
+    if !decisions.0.pending.is_empty() || review.is_some()
         || !feature
             .validation
             .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
@@ -196,10 +203,13 @@ pub fn execute(
             implementation_model,
             "feature-delivery",
             "Implement the prepared Scaffold feature and run final feature checks.",
-            &notes,
+            &decisions.prompt(&notes)?,
         );
         report_checkpoint(&checkout, &job);
+        let acknowledged = decisions.reconcile(&checkout, &job);
         delivery?;
+        acknowledged?;
+        ensure!(decisions.0.pending.is_empty(), "Operator decision missing from retained context");
     } else {
         report_checkpoint(&checkout, &job);
     }

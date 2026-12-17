@@ -76,3 +76,67 @@ exit 1
     run(&["answer", "1", "standard"]);
     assert_eq!(status()["attempt_history"], second["attempt_history"]);
 }
+
+#[test]
+fn decisions_survive_failed_delivery_and_stop_after_bound_acknowledgement() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let worker = dir.join("worker");
+    fs::write(
+        &worker,
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+state = pathlib.Path("runs")
+n = int(state.read_text())+1 if state.exists() else 1
+state.write_text(str(n))
+if n == 1:
+    print('needs-input: "Which tenant?"',file=sys.stderr)
+    sys.exit(75)
+if n == 4:
+    assert "--decisions" not in sys.argv
+    print('needs-input: "Which role?"',file=sys.stderr)
+    sys.exit(75)
+data = json.load(sys.stdin)
+assert [d["answer"] for d in data["pending"]] == ["sensitive response"]
+assert data["pending"][0]["question"] == "Which tenant?"
+proof = "forged" if n == 2 else data["nonce"]
+print("pipeline-decision-ack",proof,1,file=sys.stderr)
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let result = daemon(dir, args);
+        assert!(result.status.success(), "{result:?}");
+        result.stdout
+    };
+    let status = || {
+        let bytes = run(&["status", "1"]);
+        assert!(!String::from_utf8_lossy(&bytes).contains("sensitive response"));
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()[0].clone()
+    };
+    run(&["submit", "owner/repo", "main", "SA-733"]);
+    run(&["run", "--once"]);
+    assert_eq!(status()["pending_input"], 1);
+    run(&["answer", "1", "1", "sensitive response"]);
+    run(&["run", "--once"]);
+    assert_eq!(status()["pending_decision_ids"], serde_json::json!([1]));
+    run(&["requeue", "1"]);
+    run(&["run", "--once"]);
+    assert_eq!(status()["pending_decision_ids"], serde_json::json!([]));
+    run(&["requeue", "1"]);
+    run(&["run", "--once"]);
+    assert_eq!(status()["pending_input"], 2);
+    assert!(!daemon(dir, &["answer", "1", "1", "late answer"])
+        .status
+        .success());
+    run(&["answer", "1", "another answer"]);
+    let history: serde_json::Value = serde_json::from_slice(&run(&["decisions", "1"])).unwrap();
+    assert_eq!(history[0]["status"], "consumed");
+    assert_eq!(history[0]["consumed_at_attempt"], 3);
+    assert_eq!(history[0]["answer"], "sensitive response");
+    assert_eq!(history[1]["question"], "Which role?");
+    assert_eq!(history[1]["status"], "pending");
+    assert_eq!(history[1]["requested_at_attempt"], 4);
+}
