@@ -1,4 +1,4 @@
-// Run against the pinned delivery package in the image. With no checkpoint
+// Run against the selected delivery package in the image. With no checkpoint
 // or valid receipt these probes must stop before any source operations.
 import assert from 'node:assert/strict';
 import { executeAndCheckpoint } from './src/tools/execute-and-review/delivery.mjs';

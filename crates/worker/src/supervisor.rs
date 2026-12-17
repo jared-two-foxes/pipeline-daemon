@@ -263,7 +263,7 @@ pub fn execute(
         }
     }
     if let Some(model) = review_model {
-        // Task reviews in the pinned delivery pipeline select their starting model via routes.
+        // Task reviews in the selected delivery pipeline select their starting model via routes.
         let routes = serde_json::json!([{ "model": model, "minRequirementsBytes": 1 }]);
         command.args([
             "--env",

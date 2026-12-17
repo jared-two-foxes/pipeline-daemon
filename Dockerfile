@@ -8,14 +8,16 @@ RUN cargo build --locked --release -p linear-ticket-worker \
  && cargo install --locked --git https://github.com/jared-two-foxes/review.git review-cli
 
 FROM node:24-bookworm
-ARG DELIVERY_REV=c871811cd0ac77152dcd7b6f0faa9ab7fc33e253
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3-venv \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/scaffold \
  && /opt/scaffold/bin/pip install git+https://github.com/jared-two-foxes/scaffold.git \
- && npm install --global @earendil-works/pi-coding-agent \
- && git init /opt/delivery \
+ && npm install --global @earendil-works/pi-coding-agent
+
+# build-worker.sh passes the resolved SHA to invalidate this layer when main advances.
+ARG DELIVERY_REV=main
+RUN git init /opt/delivery \
  && git -C /opt/delivery fetch --depth=1 https://github.com/jared-two-foxes/delivery-pipeline.git "$DELIVERY_REV" \
  && git -C /opt/delivery checkout --detach FETCH_HEAD
 COPY --from=tools /usr/local/cargo /usr/local/cargo

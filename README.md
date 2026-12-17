@@ -1,19 +1,31 @@
 # Pipeline worker
 
-A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from a pluggable source: Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from a pinned delivery-pipeline revision. A small Node adapter calls delivery-pipeline's existing evidence verifier.
+A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from a pluggable source: Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. A small Node adapter calls delivery-pipeline's existing evidence verifier.
 
 ## Try one ticket
 
 Use a Linux host with Rust, Git, Docker and GNU `timeout`. Run from the root of this repository.
 
 ```sh
-docker build -t linear-ticket-worker .
+./build-worker.sh
 cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123 PROVIDER/MODEL
 ```
 
 Before either skill runs, the worker waits up to 60 seconds for Pi to expose `mcp__delivery__scaffold_tasks` from `/opt/delivery/mcp/start.mjs`. If registration times out, the worker exits with an error before sending the prompt. Check the worker log for Pi extension and MCP startup errors.
 
 For Linear work, export a read-only `LINEAR_API_KEY`. Export the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
+
+### Build and inspect the worker
+
+Each invocation of `./build-worker.sh` resolves the current `delivery-pipeline` main branch to a commit before Docker checks its cache. Rebuild to pick up upstream changes. An existing image stays on the commit it was built with.
+
+```sh
+docker image inspect linear-ticket-worker --format '{{ index .Config.Labels "io.github.jared-two-foxes.delivery-pipeline.revision" }}'
+# To rebuild with a specific delivery commit, pass its full SHA and an optional image tag.
+DELIVERY_REV=c871811cd0ac77152dcd7b6f0faa9ab7fc33e253 ./build-worker.sh linear-ticket-worker:rollback
+```
+
+Direct `docker build` defaults to `DELIVERY_REV=main` and can reuse a cached checkout. Use the script for automatic refresh and the revision label.
 
 ### Choose the models
 
@@ -118,7 +130,7 @@ For an isolated daemon retry, use a new image tag and new state paths. From the
 repository root in the same shell you use for daemon settings and credentials:
 
 ```sh
-docker build -t linear-ticket-worker:design-ref-fix .
+./build-worker.sh linear-ticket-worker:design-ref-fix
 STATE="$(mktemp -d "$HOME/pipeline-retry.XXXXXX")"
 export TICKET_WORKER_IMAGE=linear-ticket-worker:design-ref-fix
 export PIPELINE_DAEMON_STATE="$STATE/queue"
