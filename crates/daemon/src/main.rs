@@ -62,10 +62,14 @@ fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     const LIMIT: usize = 64 * 1024;
-    while let Ok(bytes) = reader.fill_buf() {
-        if bytes.is_empty() {
-            break;
-        }
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
+            // Shutdown stops new dispatches but the current worker still needs its pipe.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
         let _ = writer.write_all(bytes);
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             line.extend_from_slice(&part[..part.len().min(LIMIT - line.len())]);
@@ -411,4 +415,30 @@ fn main() {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn forwarding_preserves_partial_input_requests_across_interrupts() {
+    use std::io::{self, ErrorKind, Read};
+
+    struct InterruptedReader(u8);
+    impl Read for InterruptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => (&b"needs-in"[..]).read(buf),
+                2 | 3 => Err(ErrorKind::Interrupted.into()),
+                4 => (&b"put: \"Which tenant?\"\nfinished\n"[..]).read(buf),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    let mut output = Vec::new();
+    let mut lines = Vec::new();
+    forward(InterruptedReader(0), &mut output, |line| {
+        lines.push(line.to_owned())
+    });
+    assert_eq!(output, b"needs-input: \"Which tenant?\"\nfinished\n");
+    assert_eq!(lines, ["needs-input: \"Which tenant?\"", "finished"]);
 }
