@@ -40,6 +40,25 @@ struct Submission {
     ticket: String,
     #[serde(default = "default_source")]
     source: String,
+    #[serde(default, deserialize_with = "worker_config")]
+    config: Option<pipeline_core::config::Config>,
+}
+
+// An explicit config must be an object. Only omission selects the repository default.
+fn worker_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<pipeline_core::config::Config>, D::Error> {
+    struct ConfigObject;
+    impl<'de> serde::de::Visitor<'de> for ConfigObject {
+        type Value = pipeline_core::config::Config;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a worker configuration object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Self::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(ConfigObject).map(Some)
 }
 
 fn default_source() -> String {
@@ -343,7 +362,7 @@ async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response
         Err(_) => return response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"),
     };
     let Ok(job) = serde_json::from_slice::<Submission>(&body) else {
-        return response(StatusCode::BAD_REQUEST, "Expected repository, base, and ticket strings");
+        return response(StatusCode::BAD_REQUEST, "Expected repository, base, ticket and optional source and worker config");
     };
     let Some(target) = server.targets.iter().find(|target| {
         target.repository.eq_ignore_ascii_case(&job.repository) && target.base == job.base
@@ -356,7 +375,7 @@ async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response
     let source = job.source.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        server.queue.submit(&repository, &base, &source, &job.ticket)
+        server.queue.submit_with_config(&repository, &base, &source, &job.ticket, job.config)
     }).await {
         Ok(Ok(id)) => (StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "queued" }))).into_response(),
         Ok(Err(error)) if matches!(error.downcast_ref(), Some(SubmitError::Invalid(_))) => {
@@ -406,4 +425,27 @@ fn serve() -> Result<()> {
             .await
             .context("Serving ticket submissions")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submission_accepts_a_config_object_and_never_a_server_path() {
+        let mut body = json!({"repository":"owner/repo","base":"main","ticket":"SA-733"});
+        assert!(serde_json::from_value::<Submission>(body.clone()).unwrap().config.is_none());
+        body["config"] = json!({"version":1,"tools":{"rust":{"components":["rustfmt"]}}});
+        let job = serde_json::from_value::<Submission>(body.clone()).unwrap();
+        assert_eq!(serde_json::to_value(job.config).unwrap(), body["config"]);
+        for invalid in [
+            json!("/tmp/services.yml"), json!(null), json!([1,null,{"node":{"version":"22"}}]),
+            json!({"version":1,"tools":{"rust":{"components":["unknown"]}}}),
+            json!({"version":1,"services":{"postgres":{"type":"postgres","version":16,"database":"postgres"}}}),
+            json!({"version":1,"tools":{"bazel":{"version":"latest"}}}),
+        ] {
+            body["config"] = invalid;
+            assert!(serde_json::from_value::<Submission>(body.clone()).is_err());
+        }
+    }
 }

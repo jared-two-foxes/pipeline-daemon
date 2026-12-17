@@ -52,9 +52,22 @@ Use a small ticket with clear acceptance criteria and a target repository you tr
 
 ## Worker tools and services
 
-Commit `.daemon/services.yml` on the target repository's base branch. You can
-request tools, a service, or both in the same version 1 manifest. For example,
-a Rust project that only needs formatting can use the following file.
+Supply a version 1 worker manifest when submitting a job. The target repository
+doesn't need a daemon configuration file. You can reuse a YAML or JSON file
+outside the checkout or pipe the contents directly into the CLI.
+
+```sh
+pipeline-daemon submit OWNER/REPO main SA-123 --config ~/worker-configs/rust.yml
+printf '%s\n' '{"version":1,"tools":{"node":{"version":"22","install":"npm-ci"}}}' \
+  | pipeline-daemon submit OWNER/REPO main SA-124 --config -
+```
+
+The CLI accepts up to 8 KiB of UTF-8 input. Combine `--config` with
+`--source` in either order. HTTP clients can send an inline `config` object
+through [the submission API](#submit-a-ticket-remotely).
+
+You can request tools, a service, or both. For example, save the following
+as `~/worker-configs/rust.yml` to request a Rust formatter.
 
 ```yaml
 version: 1
@@ -64,9 +77,27 @@ tools:
     components: [rustfmt]
 ```
 
-The supervisor reads the manifest, `rust-toolchain.toml` and `.bazelversion` from
-the job's recorded base commit. Each must be a regular UTF-8 file of at most
-8 KiB. Changes in the worktree cannot change the worker's setup.
+The CLI and API validate the settings before enqueueing. The queue stores a
+snapshot of those settings. You can edit or delete the original file after
+submission. Retries, operator answers and review revisions reuse the snapshot.
+Keep secrets out of the manifest. The local status command shows the settings,
+and the daemon passes them to the supervisor as an argument.
+
+The supervisor uses the following rules when preparing the checkout.
+
+1. A submitted config replaces the entire `.daemon/services.yml` for that job.
+   Include all required tools and services in the submission.
+2. Without an explicit config, the supervisor uses `.daemon/services.yml` from
+   the recorded baseline if present. Older jobs keep this behavior.
+3. In either case the supervisor reads native `rust-toolchain.toml` and
+   `.bazelversion` pins from the recorded baseline. It checks for conflicts
+   before starting the worker. Each repository file must be a regular UTF-8
+   file of at most 8 KiB.
+
+The supervisor rejects a changed configuration for a retained checkout.
+Requeue an existing job to preserve its setup. To run with different settings,
+use a fresh checkout and state directory. Upgrade the API, daemon, supervisor
+and worker image together before submitting configured jobs.
 
 ### Rust
 
@@ -95,7 +126,7 @@ Rebuild both the supervisor and the worker image with
 `cargo build --locked --release -p linear-ticket-worker` and `./build-worker.sh`.
 The image includes rustfmt and Clippy for its bundled toolchain, so a job
 retaining a baseline without a manifest can use those tools after a rebuild.
-A new manifest on the base branch only applies to jobs using that new baseline.
+A new repository manifest only applies to jobs using that new baseline without a submitted config.
 
 ### Node.js and SvelteKit
 
@@ -418,6 +449,25 @@ curl --fail-with-body https://pipeline.example.com/v1/jobs \
   -H "Authorization: Bearer ${PIPELINE_API_TOKEN}" \
   -H 'Content-Type: application/json' \
   --data '{"repository":"OWNER/REPO","base":"main","ticket":"SA-124","source":"linear"}'
+```
+
+A web client can include an optional `config` object in the same request.
+The API accepts the settings directly and rejects file paths, invalid
+settings and explicit `null`. The entire submission body is limited to 4 KiB.
+
+```json
+{
+  "repository": "OWNER/REPO",
+  "base": "main",
+  "ticket": "SA-125",
+  "config": {
+    "version": 1,
+    "tools": { "node": { "version": "22", "install": "npm-ci" } },
+    "services": {
+      "postgres": { "type": "postgres", "version": 16, "database": "app_test" }
+    }
+  }
+}
 ```
 
 A successful request returns HTTP 202 with the persistent job ID and

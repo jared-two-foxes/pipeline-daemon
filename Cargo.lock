@@ -453,8 +453,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "toml",
- "yaml-rust2",
 ]
 
 [[package]]
@@ -553,6 +551,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
+ "yaml-rust2",
 ]
 
 [[package]]

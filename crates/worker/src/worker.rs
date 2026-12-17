@@ -123,7 +123,7 @@ pub fn execute(
         "Checkout is on a different branch"
     );
     // Keep temporary installations alive for both skills and final verification.
-    let _tools = tools.provision(&checkout).context("Worker tool provisioning failed before Delivery")?;
+    let _tools = crate::tools::provision(tools, &checkout).context("Worker tool provisioning failed before Delivery")?;
     let answer = staged(work, "operator-answer.md")?;
     let review = staged(work, "review-feedback.md")?;
     let requirements = staged(work, "requirements.md")?;

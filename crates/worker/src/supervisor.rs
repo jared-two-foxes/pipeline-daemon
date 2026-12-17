@@ -124,6 +124,7 @@ pub struct Unit<'a> {
     pub base: &'a str,
     pub source: &'a str,
     pub ticket: &'a str,
+    pub config: Option<pipeline_core::config::Config>,
 }
 
 pub fn execute(
@@ -133,7 +134,7 @@ pub fn execute(
     review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
-    let Unit { repository, base, source, ticket } = unit;
+    let Unit { repository, base, source, ticket, config } = unit;
     validate_inputs(repository, source, ticket)?;
     validate_base(base)?;
     let work_source = pipeline_core::source::lookup(source)?;
@@ -189,9 +190,10 @@ pub fn execute(
         branch,
         baseline: String::new(),
         requirements: requirements.clone(),
+        config,
     };
     prepare(&work, &remote, &mut job)?;
-    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline)?;
+    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
@@ -491,6 +493,20 @@ mod service_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_checkout_rejects_changed_worker_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = Job {
+            repository: "owner/repo".into(), base: "main".into(), ticket: "SA-733".into(),
+            branch: "ticket-worker/sa-733".into(), baseline: "a".repeat(40), requirements: None,
+            config: Some(pipeline_core::config::parse("version: 1\ntools: {node: {version: '22'}}").unwrap()),
+        };
+        fs::write(dir.path().join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        prepare(dir.path(), "", &mut job).unwrap();
+        job.config = None;
+        assert!(prepare(dir.path(), "", &mut job).unwrap_err().to_string().contains("differs"));
+    }
 
     fn git_in(directory: &Path, args: &[&str]) -> String {
         let output = Command::new("git")

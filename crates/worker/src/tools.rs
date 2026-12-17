@@ -1,94 +1,48 @@
 //! A closed set of development tools, resolved by the supervisor and checked in the worker.
-use crate::{capture, git, rust_tools::RustSpec};
+use crate::{capture, git, rust_tools};
 use anyhow::{ensure, Context, Result};
+pub(crate) use pipeline_core::config::Tools;
+use pipeline_core::config::{Bazel, Install, Node, NodeVersion};
 use pipeline_core::process::run;
-use serde::{Deserialize, Serialize};
 use std::{env, path::Path, process::Command};
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Tools {
-    pub(crate) rust: Option<RustSpec>,
-    pub(crate) bazel: Option<Bazel>,
-    node: Option<Node>,
-}
-
-impl Tools {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rust.is_none() && self.bazel.is_none() && self.node.is_none()
+pub(crate) fn provision(tools: Tools, checkout: &Path) -> Result<Option<tempfile::TempDir>> {
+    if let Some(node) = tools.node {
+        provision_node(&node, checkout).context("Preparing Node.js and npm")?;
     }
-
-    pub(crate) fn validate(mut self) -> Result<Self> {
-        ensure!(!self.is_empty(), "Specify at least one worker tool");
-        self.rust = self.rust.map(RustSpec::validate).transpose()?;
-        if let Some(bazel) = &self.bazel {
-            bazel.validate()?;
-        }
-        Ok(self)
+    if let Some(bazel) = tools.bazel {
+        provision_bazel(&bazel).context("Preparing Bazel and C++")?;
     }
-
-    pub(crate) fn provision(self, checkout: &Path) -> Result<Option<tempfile::TempDir>> {
-        if let Some(node) = self.node {
-            node.provision(checkout)
-                .context("Preparing Node.js and npm")?;
-        }
-        if let Some(bazel) = self.bazel {
-            bazel.provision().context("Preparing Bazel and C++")?;
-        }
-        if let Some(spec) = self.rust {
-            let home = spec.provision().context("Preparing Rust")?;
-            spec.activate(home.as_ref().map(|dir| dir.path()));
-            return Ok(home);
-        }
-        Ok(None)
+    if let Some(spec) = tools.rust {
+        let home = rust_tools::provision(&spec).context("Preparing Rust")?;
+        rust_tools::activate(&spec, home.as_ref().map(|dir| dir.path()));
+        return Ok(home);
     }
+    Ok(None)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Node {
-    version: NodeVersion,
-    install: Option<Install>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-enum NodeVersion {
-    #[serde(rename = "22")]
-    V22,
-    #[serde(rename = "24")]
-    V24,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-enum Install {
-    #[serde(rename = "npm-ci")]
-    NpmCi,
-}
-
-impl Node {
-    fn provision(&self, checkout: &Path) -> Result<()> {
-        let major = match self.version {
-            NodeVersion::V22 => {
-                let path = env::var_os("PATH").context("Missing worker PATH")?;
-                let paths = std::iter::once("/opt/node22/node_modules/.bin".into())
-                    .chain(env::split_paths(&path));
-                env::set_var("PATH", env::join_paths(paths)?);
-                "22"
-            }
-            NodeVersion::V24 => "24",
-        };
-        let version = capture(Command::new("node").arg("--version"))?;
-        ensure!(
-            version.starts_with(&format!("v{major}.")),
-            "Expected Node.js {major}, found {version}"
-        );
-        let npm = capture(Command::new("npm").arg("--version"))?;
-        eprintln!("Worker preflight: Node.js {version}, npm {npm}");
-        if let Some(Install::NpmCi) = self.install {
-            install_dependencies(checkout)?;
+fn provision_node(node: &Node, checkout: &Path) -> Result<()> {
+    let major = match node.version {
+        NodeVersion::V22 => {
+            let path = env::var_os("PATH").context("Missing worker PATH")?;
+            let paths = std::iter::once("/opt/node22/node_modules/.bin".into())
+                .chain(env::split_paths(&path));
+            env::set_var("PATH", env::join_paths(paths)?);
+            "22"
         }
-        Ok(())
+        NodeVersion::V24 => "24",
+    };
+    let version = capture(Command::new("node").arg("--version"))?;
+    ensure!(
+        version.starts_with(&format!("v{major}.")),
+        "Expected Node.js {major}, found {version}"
+    );
+    let npm = capture(Command::new("npm").arg("--version"))?;
+    eprintln!("Worker preflight: Node.js {version}, npm {npm}");
+    if let Some(Install::NpmCi) = node.install {
+        install_dependencies(checkout)?;
     }
+    Ok(())
 }
 
 fn install_dependencies(checkout: &Path) -> Result<()> {
@@ -120,50 +74,23 @@ fn install_dependencies(checkout: &Path) -> Result<()> {
     ]))
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bazel {
-    pub(crate) version: String,
-}
-
-impl Bazel {
-    pub(crate) fn new(version: &str) -> Result<Self> {
-        let spec = Self {
-            version: version.into(),
-        };
-        spec.validate()?;
-        Ok(spec)
-    }
-
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version.split('.').count() == 3
-                && self.version.split('.').all(|part| !part.is_empty()
-                    && part.len() <= 4
-                    && part.bytes().all(|c| c.is_ascii_digit())),
-            "Bazel requires an exact numeric release such as 8.4.2"
-        );
-        Ok(())
-    }
-
-    fn provision(&self) -> Result<()> {
-        env::set_var("USE_BAZEL_VERSION", &self.version);
-        env::set_var("BAZELISK_SKIP_WRAPPER", "true");
-        env::set_var("CC", "gcc-14");
-        env::set_var("CXX", "g++-14");
-        let actual = capture(Command::new("bazel").arg("--version"))?;
-        ensure!(
-            actual == format!("bazel {}", self.version),
-            "Expected Bazel {}, found {actual}",
-            self.version
-        );
-        let gcc = capture(Command::new("gcc-14").arg("-dumpversion"))?;
-        let gxx = capture(Command::new("g++-14").arg("-dumpversion"))?;
-        ensure!(gcc == "14" && gxx == "14", "Expected GCC and G++ 14");
-        run(Command::new("pkg-config").args(["--print-errors", "--exists", "sdl2", "gl"]))?;
-        eprintln!("Worker preflight: {actual}, GCC {gcc}, SDL2 and OpenGL");
-        Ok(())
-    }
+fn provision_bazel(bazel: &Bazel) -> Result<()> {
+    env::set_var("USE_BAZEL_VERSION", &bazel.version);
+    env::set_var("BAZELISK_SKIP_WRAPPER", "true");
+    env::set_var("CC", "gcc-14");
+    env::set_var("CXX", "g++-14");
+    let actual = capture(Command::new("bazel").arg("--version"))?;
+    ensure!(
+        actual == format!("bazel {}", bazel.version),
+        "Expected Bazel {}, found {actual}",
+        bazel.version
+    );
+    let gcc = capture(Command::new("gcc-14").arg("-dumpversion"))?;
+    let gxx = capture(Command::new("g++-14").arg("-dumpversion"))?;
+    ensure!(gcc == "14" && gxx == "14", "Expected GCC and G++ 14");
+    run(Command::new("pkg-config").args(["--print-errors", "--exists", "sdl2", "gl"]))?;
+    eprintln!("Worker preflight: {actual}, GCC {gcc}, SDL2 and OpenGL");
+    Ok(())
 }
 
 #[cfg(test)]

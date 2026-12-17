@@ -24,6 +24,8 @@ struct Job {
     /// a checkout whose validation was done against different requirements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requirements: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config: Option<pipeline_core::config::Config>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,17 +88,23 @@ fn run_cli() -> Result<()> {
             worker::execute(design, implementation, tools::Tools::default())
         }
         [mode, design, implementation, tools] if mode == "worker" => {
-            let spec = serde_json::from_str::<tools::Tools>(tools)?.validate()?;
+            let spec = serde_json::from_str::<tools::Tools>(tools)?;
+            spec.validate()?;
             worker::execute(design, implementation, spec)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;
             let mut model = None;
             let mut publish = false;
+            let mut config = None;
             let mut options = rest.iter();
             while let Some(argument) = options.next() {
                 match argument.as_str() {
                     "--publish" => publish = true,
+                    "--config-json" if config.is_none() => {
+                        let text = options.next().context("--config-json needs a worker config")?;
+                        config = Some(serde_json::from_str(text).context("Invalid worker config")?);
+                    }
                     "--source" => {
                         source = options.next().context("--source needs a name")?.as_str();
                     }
@@ -114,6 +122,7 @@ fn run_cli() -> Result<()> {
                     base,
                     source,
                     ticket,
+                    config,
                 },
                 model.unwrap_or(&implementation),
                 &implementation,

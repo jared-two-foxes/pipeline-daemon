@@ -62,6 +62,13 @@ fn dispatch(worker: &Path, job: &Job, publish: bool) -> (State, String) {
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
     command.args(["run", &job.repository, &job.base, &job.ticket, "--source", &job.source]);
+    if let Some(config) = &job.config {
+        // Pass the validated snapshot. A worker predating this flag must fail closed.
+        let Ok(json) = serde_json::to_string(config) else {
+            return (State::Blocked, "Could not encode worker config".into());
+        };
+        command.args(["--config-json", &json]);
+    }
     if publish {
         command.arg("--publish");
     }
@@ -324,12 +331,19 @@ fn run_cli() -> Result<()> {
     let queue = Queue::from_env()?;
     match args {
         [action, repository, base, ticket, rest @ ..] if action == "submit" => {
-            let source = match rest {
-                [] => pipeline_core::source::DEFAULT_SOURCE,
-                [flag, name] if flag == "--source" => name.as_str(),
-                _ => bail!("Expected submit OWNER/REPO BASE REFERENCE [--source NAME]"),
-            };
-            println!("{}", queue.submit(repository, base, source, ticket)?);
+            let mut source = None;
+            let mut config = None;
+            for pair in rest.chunks(2) {
+                match pair {
+                    [flag, name] if flag == "--source" && source.is_none() => source = Some(name.as_str()),
+                    [flag, path] if flag == "--config" && config.is_none() => {
+                        config = Some(pipeline_core::config::Config::read(Path::new(path))?);
+                    }
+                    _ => bail!("Expected submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH]"),
+                }
+            }
+            let source = source.unwrap_or(pipeline_core::source::DEFAULT_SOURCE);
+            println!("{}", queue.submit_with_config(repository, base, source, ticket, config)?);
         }
         [action, rest @ ..] if action == "status" && rest.len() <= 1 => {
             let id = rest.first().map(|value| value.parse::<u64>()).transpose()?;
@@ -349,7 +363,7 @@ fn run_cli() -> Result<()> {
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | answer JOB_ID TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

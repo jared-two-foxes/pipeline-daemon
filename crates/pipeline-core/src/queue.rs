@@ -47,6 +47,8 @@ pub struct Job {
     /// Work source the reference belongs to. Queues written before sources existed are Linear.
     #[serde(default = "default_source")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<crate::config::Config>,
     pub state: State,
     pub attempts: u64,
     pub detail: Option<String>,
@@ -393,6 +395,13 @@ impl Queue {
     }
 
     pub fn submit(&self, repository: &str, base: &str, source: &str, ticket: &str) -> Result<u64> {
+        self.submit_with_config(repository, base, source, ticket, None)
+    }
+
+    pub fn submit_with_config(
+        &self, repository: &str, base: &str, source: &str, ticket: &str,
+        config: Option<crate::config::Config>,
+    ) -> Result<u64> {
         validate_inputs(repository, source, ticket).map_err(SubmitError::Invalid)?;
         validate_base(base).map_err(SubmitError::Invalid)?;
         self.access(true, |state| {
@@ -411,6 +420,7 @@ impl Queue {
                 base: base.into(),
                 ticket: ticket.into(),
                 source: source.into(),
+                config,
                 state: State::Queued,
                 attempts: 0,
                 detail: None,
@@ -693,6 +703,7 @@ mod tests {
             base: "main".into(),
             ticket: "SA-1".into(),
             source: "linear".into(),
+            config: None,
             state,
             attempts: 1,
             detail: Some("Which branch?".into()),
