@@ -87,6 +87,19 @@ fn run_skill(
         .current_dir(checkout))
 }
 
+// Best effort only. Reading progress must never replace the original failure
+// or grant permission to publish a commit.
+fn report_checkpoint(checkout: &Path, job: &Job) {
+    if let Ok(commit) = capture(Command::new("node")
+        .args(["/opt/delivery/verification.mjs", "last-checkpoint", &job.ticket, &job.branch, &job.baseline])
+        .current_dir(checkout))
+    {
+        if crate::sha(&commit) {
+            eprintln!("pipeline-task-commit {commit}");
+        }
+    }
+}
+
 /// Runs one skill. A pending input request wins over the skill's exit status, because the
 /// model may exit non-zero after asking.
 fn run_skill_or_ask(
@@ -124,6 +137,8 @@ pub fn execute(
     );
     // Keep temporary installations alive for both skills and final verification.
     let _tools = crate::tools::provision(tools, &checkout).context("Worker tool provisioning failed before Delivery")?;
+    eprintln!("pipeline-checkpoint tools ready");
+    pipeline_core::diagnostics::Stage::Planning.report();
     let answer = staged(work, "operator-answer.md")?;
     let review = staged(work, "review-feedback.md")?;
     let requirements = staged(work, "requirements.md")?;
@@ -167,21 +182,28 @@ pub fn execute(
     let Some(feature) = feature else {
         anyhow::bail!("No prepared Scaffold feature. Inspect the worker output.");
     };
+    eprintln!("pipeline-checkpoint design prepared");
     // A revision always runs the skill: validation from before the new commits no longer applies.
     if review.is_some()
         || !feature
             .validation
             .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
     {
-        run_skill_or_ask(
+        pipeline_core::diagnostics::Stage::Execution.report();
+        let delivery = run_skill_or_ask(
             &checkout,
             &job,
             implementation_model,
             "feature-delivery",
             "Implement the prepared Scaffold feature and run final feature checks.",
             &notes,
-        )?;
+        );
+        report_checkpoint(&checkout, &job);
+        delivery?;
+    } else {
+        report_checkpoint(&checkout, &job);
     }
+    pipeline_core::diagnostics::Stage::Verification.report();
     let checked: Checked = serde_json::from_str(&capture(
         Command::new("node")
             .args([
@@ -193,6 +215,7 @@ pub fn execute(
             ])
             .current_dir(&checkout),
     )?)?;
+    eprintln!("pipeline-checkpoint validation passed");
     let reference = format!("refs/heads/{}", job.branch);
     let pending = work.join("checked.bundle.tmp");
     run(git(&checkout)

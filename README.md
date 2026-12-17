@@ -345,6 +345,35 @@ the worker and its cleanup. A failed or interrupted job is blocked. Inspect
 the logs, checkout, and Docker state before running
 `pipeline-daemon requeue JOB_ID`.
 
+### Diagnosing a stopped attempt
+
+Run `pipeline-daemon status JOB_ID` to see `detail` and `attempt_history`.
+For example, inspect just the most recent dispatch with
+
+```sh
+target/release/pipeline-daemon status 1 | jq '.[0] | {state, detail, latest: .attempt_history[-1]}'
+```
+
+Each attempt records its number, outcome, stage, reason, recovery guidance,
+whether the worker requested operator input, and a short event log. The
+`last_checkpoint` field is the last worker milestone reported.
+`last_task_commit` is the most recent Scaffold ledger checkpoint observed
+after Delivery, or null when unavailable. It does not authorize publication.
+Use the current job state to choose between answering and requeueing.
+The HTTP status endpoints include `last_attempt` and omit operator answers.
+
+The daemon saves up to 32 diagnostic events plus the outcome per attempt
+in the queue, atomically with the state transition. Requeueing retains them.
+Older attempts have no backfilled log. A daemon crash before that write
+leaves only an interruption record on recovery. Rebuild the worker image and
+host binaries together to enable stage and checkpoint reporting.
+
+Only known events and recognized failure descriptions are retained in the log.
+Messages inferred from worker output are hints. If the cause is unknown,
+inspect the daemon terminal or service journal for the original output.
+Keep those streams private. They can contain sensitive data, as can the
+existing CLI answer and input question fields.
+
 After a ticket run succeeds, the daemon looks for a pull request from
 `ticket-worker/<ticket>` into the base branch. If one exists, the job waits in
 `awaiting_review` and finishes when the PR is merged or closed without merge.
