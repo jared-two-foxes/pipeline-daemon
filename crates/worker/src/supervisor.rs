@@ -272,20 +272,22 @@ pub fn execute(
             &format!("REVIEW_MODEL_ROUTES={routes}"),
         ]);
     }
-    lock.prepare_service(service_spec)?;
+    lock.prepare_service(service_spec.postgres)?;
     lock.configure_worker(&mut command);
     lock.worker_may_be_running = true;
-    let status = command
-        .args([
-            "--mount",
-            &format!("type=bind,src={},dst=/job", work.display()),
-            &image,
-            "worker",
-            design_model,
-            implementation_model,
-        ])
-        .status()
-        .context("Starting docker")?;
+    command.args([
+        "--mount",
+        &format!("type=bind,src={},dst=/job", work.display()),
+        &image,
+        "worker",
+        design_model,
+        implementation_model,
+    ]);
+    // Older worker images reject the extra argument instead of silently skipping provisioning.
+    if let Some(rust) = service_spec.rust {
+        command.arg(serde_json::to_string(&rust)?);
+    }
+    let status = command.status().context("Starting docker")?;
     if lock.worker_exited(status)? {
         let question = read_input_request(&work.join("repo"))?
             .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());

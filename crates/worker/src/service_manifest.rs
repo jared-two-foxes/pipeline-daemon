@@ -1,6 +1,6 @@
 //! Read the optional worker manifest from the recorded baseline, never the worktree.
 
-use crate::{capture, git, sha};
+use crate::{capture, git, rust_tools::RustSpec, sha};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -28,7 +28,20 @@ pub(crate) struct PostgresSpec {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u64,
-    services: Services,
+    services: Option<Services>,
+    tools: Option<Tools>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tools {
+    rust: RustSpec,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WorkerSpec {
+    pub(crate) postgres: Option<PostgresSpec>,
+    pub(crate) rust: Option<RustSpec>,
 }
 
 #[derive(Deserialize)]
@@ -47,33 +60,42 @@ struct Postgres {
     allow_create_database: bool,
 }
 
-pub(crate) fn load(checkout: &Path, baseline: &str) -> Result<Option<PostgresSpec>> {
-    ensure!(sha(baseline), "Invalid baseline for worker service manifest");
-    let entry = capture(git(checkout).args(["--no-replace-objects", "ls-tree", baseline, "--", PATH]))?;
+pub(crate) fn load(checkout: &Path, baseline: &str) -> Result<WorkerSpec> {
+    let mut spec = baseline_file(checkout, baseline, PATH)?
+        .map(|text| parse(&text)).transpose()?.unwrap_or_default();
+    if let Some(text) = baseline_file(checkout, baseline, "rust-toolchain.toml")? {
+        spec.rust = Some(RustSpec::from_toolchain(&text, spec.rust)?);
+    }
+    Ok(spec)
+}
+
+fn baseline_file(checkout: &Path, baseline: &str, path: &str) -> Result<Option<String>> {
+    ensure!(sha(baseline), "Invalid baseline for worker configuration");
+    let entry = capture(git(checkout).args(["--no-replace-objects", "ls-tree", baseline, "--", path]))?;
     if entry.is_empty() {
         return Ok(None);
     }
     let (metadata, name) = entry.split_once('\t').context("Invalid manifest tree entry")?;
     let fields: Vec<_> = metadata.split_ascii_whitespace().collect();
     let ["100644" | "100755", "blob", oid] = fields.as_slice() else {
-        bail!("{PATH} must be a regular tracked file");
+        bail!("{path} must be a regular tracked file");
     };
-    ensure!(name == PATH && sha(oid), "Invalid manifest tree entry");
+    ensure!(name == path && sha(oid), "Invalid manifest tree entry");
     let size: usize = capture(git(checkout).args(["--no-replace-objects", "cat-file", "-s", oid]))?
-        .parse().context("Invalid manifest blob size")?;
-    ensure!(size <= MAX_BYTES, "{PATH} exceeds {MAX_BYTES} bytes");
+        .parse().context("Invalid configuration blob size")?;
+    ensure!(size <= MAX_BYTES, "{path} exceeds {MAX_BYTES} bytes");
     let output = git(checkout).args(["--no-replace-objects", "cat-file", "blob", oid]).output()
-        .context("Reading worker service manifest")?;
-    ensure!(output.status.success() && output.stdout.len() == size, "Could not read manifest blob");
-    let text = std::str::from_utf8(&output.stdout).map_err(|_| anyhow::anyhow!("{PATH} must be UTF-8"))?;
-    parse(text).map(Some)
+        .context("Reading worker configuration")?;
+    ensure!(output.status.success() && output.stdout.len() == size, "Could not read configuration blob");
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| anyhow::anyhow!("{path} must be UTF-8"))?;
+    Ok(Some(text.to_owned()))
 }
 
 fn next(parser: &mut Parser<impl Iterator<Item = char>>) -> Result<Event> {
     parser.next_token().map(|(event, _)| event).map_err(|_| anyhow::anyhow!("Invalid YAML in {PATH}"))
 }
 
-// Accept only scalar values and shallow maps. Reject YAML aliases, tags and
+// Accept shallow maps, scalars and flat lists of simple strings. Reject YAML aliases, tags and
 // anchors before any expansion, as well as duplicate keys and extra documents.
 fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result<Value> {
     ensure!(depth <= 3, "Unexpected nesting in {PATH}");
@@ -87,6 +109,17 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
         ensure!(!map.contains_key(&key), "Duplicate key in {PATH}");
         let value = match next(parser)? {
             Event::MappingStart(0, None) => mapping(parser, depth + 1)?,
+            Event::SequenceStart(0, None) if key == "components" => {
+                let mut items = Vec::new();
+                loop {
+                    match next(parser)? {
+                        Event::SequenceEnd => break,
+                        Event::Scalar(item, _, 0, None) => items.push(Value::String(item)),
+                        _ => bail!("Expected a simple list in {PATH}"),
+                    }
+                }
+                Value::Array(items)
+            }
             Event::Scalar(value, style, 0, None) => {
                 if style == TScalarStyle::Plain {
                     match value.as_str() {
@@ -106,7 +139,7 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
     }
 }
 
-fn parse(text: &str) -> Result<PostgresSpec> {
+fn parse(text: &str) -> Result<WorkerSpec> {
     ensure!(!text.trim_start_matches('\u{feff}').lines().any(|line| line.starts_with('%')),
         "YAML directives are not supported in {PATH}");
     let mut parser = Parser::new_from_str(text);
@@ -115,9 +148,18 @@ fn parse(text: &str) -> Result<PostgresSpec> {
     let value = mapping(&mut parser, 1)?;
     ensure!(next(&mut parser)? == Event::DocumentEnd && next(&mut parser)? == Event::StreamEnd,
         "Expected one document in {PATH}");
-    let Manifest { version, services: Services { postgres } } = serde_json::from_value(value)
+    let Manifest { version, services, tools } = serde_json::from_value(value)
         .map_err(|_| anyhow::anyhow!("Invalid {PATH} schema (see README)"))?;
-    ensure!(version == 1 && postgres.r#type == "postgres" && postgres.version == 16,
+    ensure!(version == 1 && (services.is_some() || tools.is_some()),
+        "{PATH} requires version 1 and services or tools");
+    Ok(WorkerSpec {
+        postgres: services.map(|s| validate_postgres(s.postgres)).transpose()?,
+        rust: tools.map(|t| t.rust.validate()).transpose()?,
+    })
+}
+
+fn validate_postgres(postgres: Postgres) -> Result<PostgresSpec> {
+    ensure!(postgres.r#type == "postgres" && postgres.version == 16,
         "{PATH} requires version 1 and a Postgres 16 service");
     let database = postgres.database;
     ensure!(database.len() <= 63 && database.starts_with(|c: char| c.is_ascii_lowercase())
@@ -137,8 +179,8 @@ mod tests {
 
     #[test]
     fn parses_postgres_with_an_opt_in_to_create_databases() {
-        assert_eq!(parse(VALID).unwrap(), PostgresSpec { database: "ordna_test".into(), allow_create_database: false });
-        assert!(parse(&format!("{VALID}    allow_create_database: true\n")).unwrap().allow_create_database);
+        assert_eq!(parse(VALID).unwrap().postgres.unwrap(), PostgresSpec { database: "ordna_test".into(), allow_create_database: false });
+        assert!(parse(&format!("{VALID}    allow_create_database: true\n")).unwrap().postgres.unwrap().allow_create_database);
     }
 
     #[test]
@@ -178,15 +220,65 @@ mod tests {
     }
 
     #[test]
+    fn tools_are_independent_of_postgres() {
+        let tools = "tools:\n  rust:\n    version: '1.100.1'\n    components:\n      - rustfmt\n      - clippy\n";
+        let only = parse(&format!("version: 1\n{tools}")).unwrap();
+        assert!(only.postgres.is_none());
+        let combined = parse(&format!("{VALID}{tools}")).unwrap();
+        assert_eq!(combined.postgres.unwrap().database, "ordna_test");
+        for request in [only.rust, combined.rust] {
+            let json = serde_json::to_value(request.unwrap()).unwrap();
+            assert_eq!(json["version"], "1.100.1");
+            assert_eq!(json["components"], serde_json::json!(["rustfmt", "clippy"]));
+        }
+        assert!(parse(VALID).unwrap().rust.is_none());
+    }
+
+    #[test]
+    fn detects_and_merges_only_baseline_toolchain_settings() {
+        let root = repo();
+        let repo = root.path();
+        let file = repo.join("rust-toolchain.toml");
+        fs::write(&file, "[toolchain]\nchannel = '1.100.1'\nprofile = 'minimal'\ncomponents = ['clippy']").unwrap();
+        let standalone = commit(repo);
+        fs::write(repo.join(PATH), "version: 1\ntools:\n  rust:\n    components: [rustfmt, clippy]").unwrap();
+        let combined = commit(repo);
+        fs::write(&file, "[toolchain]\nchannel = 'beta'").unwrap();
+        fs::write(repo.join(PATH), "invalid").unwrap();
+        let single = serde_json::to_value(load(repo, &standalone).unwrap().rust).unwrap();
+        assert_eq!(single["components"], serde_json::json!(["clippy"]));
+        let both = serde_json::to_value(load(repo, &combined).unwrap().rust).unwrap();
+        assert_eq!(both["version"], "1.100.1");
+        assert_eq!(both["components"], serde_json::json!(["rustfmt", "clippy"]));
+        fs::write(repo.join(PATH), "version: 1\ntools:\n  rust:\n    version: stable").unwrap();
+        assert!(load(repo, &commit(repo)).unwrap_err().to_string().contains("Conflicting"));
+    }
+
+    #[test]
+    fn rejects_unsupported_tool_configuration() {
+        for input in [
+            "version: '--help'", "version: '../bad'", "version: '1.2.3;echo'",
+            "components: [unknown]", "components: [!!str rustfmt]", "components: [[rustfmt]]",
+            "components: [&anchor rustfmt]", "components: []", "install: test_secret",
+        ] {
+            let yaml = format!("version: 1\ntools:\n  rust:\n    {input}");
+            assert!(!parse(&yaml).unwrap_err().to_string().contains("test_secret"));
+        }
+        assert!(parse("version: 1").is_err());
+        assert!(parse("version: 1\ntools:\n  rust: [stable]").is_err());
+        assert!(RustSpec::from_toolchain("[toolchain]\npath = '/tmp/custom'", None).is_err());
+    }
+
+    #[test]
     fn reads_only_the_recorded_baseline() {
         let root = repo();
         let absent = commit(root.path());
         fs::write(root.path().join(PATH), VALID).unwrap();
-        assert!(load(root.path(), &absent).unwrap().is_none());
+        assert!(load(root.path(), &absent).unwrap().postgres.is_none());
         let baseline = commit(root.path());
         fs::write(root.path().join(PATH), "invalid revised manifest").unwrap();
         commit(root.path());
-        assert_eq!(load(root.path(), &baseline).unwrap().unwrap().database, "ordna_test");
+        assert_eq!(load(root.path(), &baseline).unwrap().postgres.unwrap().database, "ordna_test");
     }
 
     #[test]
@@ -194,7 +286,7 @@ mod tests {
         let root = repo();
         fs::write(root.path().join(".pipeline-worker.yml"), VALID).unwrap();
         let baseline = commit(root.path());
-        assert!(load(root.path(), &baseline).unwrap().is_none());
+        assert!(load(root.path(), &baseline).unwrap().postgres.is_none());
     }
 
     #[test]
@@ -205,7 +297,7 @@ mod tests {
         fs::remove_dir(root.path().join(".daemon")).unwrap();
         symlink("alternative", root.path().join(".daemon")).unwrap();
         let baseline = commit(root.path());
-        assert!(load(root.path(), &baseline).unwrap().is_none());
+        assert!(load(root.path(), &baseline).unwrap().postgres.is_none());
     }
 
     #[test]

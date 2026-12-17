@@ -1,4 +1,6 @@
 FROM rust:1-bookworm AS tools
+# Keep formatting available for retained jobs whose baseline predates tools manifests.
+RUN rustup component add rustfmt clippy && cargo fmt --version && cargo clippy --version
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

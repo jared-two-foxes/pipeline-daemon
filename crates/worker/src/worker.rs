@@ -104,10 +104,22 @@ fn run_skill_or_ask(
     outcome
 }
 
-pub fn execute(design_model: &str, implementation_model: &str) -> Result<()> {
+pub fn execute(
+    design_model: &str,
+    implementation_model: &str,
+    rust: Option<crate::rust_tools::RustSpec>,
+) -> Result<()> {
     let work = Path::new("/job");
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
+    // Keep a private installation alive through both skills and final verification.
+    let _rust_home = if let Some(spec) = rust {
+        let home = spec.provision().context("Worker Rust tool provisioning failed before Delivery")?;
+        spec.activate(home.as_ref().map(|dir| dir.path()));
+        home
+    } else {
+        None
+    };
     let agent = tempfile::tempdir()?;
     run(Command::new("cp")
         .args(["-R", "/opt/pi-agent/."])

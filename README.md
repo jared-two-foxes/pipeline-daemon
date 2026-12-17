@@ -48,12 +48,59 @@ export REVIEW_ESCALATION_MODELS=opencode/gpt-6.2-sol,opencode/gpt-6.2-astra
 
 The chain is used when delivery-pipeline starts a continuation after an eligible incomplete review, such as a review that exhausted its budget. Completed verdicts and infrastructure failures do not trigger escalation. An explicit tool chain or the chain saved in the task receipt takes precedence. Rebuild the worker image after updating.
 
-Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For target-specific dependencies, use a derived image and set `TICKET_WORKER_IMAGE`.
+Use a small ticket with clear acceptance criteria and a target repository you trust to build and test. The container can access the network, and its build and test processes can see the worker's model and Linear credentials. For dependencies outside the supported worker tools, use a derived image and set `TICKET_WORKER_IMAGE`.
 
-## Worker services
+## Worker tools and services
 
-A target repository can request one disposable PostgreSQL service by committing
-`.daemon/services.yml` on the base branch:
+Commit `.daemon/services.yml` on the target repository's base branch. You can
+request tools, a service, or both in the same version 1 manifest. For example,
+a Rust project that only needs formatting can use the following file.
+
+```yaml
+version: 1
+tools:
+  rust:
+    version: "1.100.1"
+    components: [rustfmt]
+```
+
+The supervisor reads the manifest and any root `rust-toolchain.toml` from
+the job's recorded base commit. Each must be a regular UTF-8 file of at most
+8 KiB. Changes in the worktree cannot change the worker's setup.
+
+### Rust
+
+- `tools.rust.version` accepts a release such as `1.100.1` or `1.100`, or
+  `stable`, `beta` or `nightly`. Pin a full version for repeatable builds.
+  The worker uses the TOML channel when the manifest omits the version,
+  falling back to `stable` when only components are requested.
+- `tools.rust.components` supports `rustfmt` and `clippy`. Supply a version,
+  components, or both. The worker uses rustup with a minimal installation
+  plus the requested tools. Arbitrary install commands are unsupported.
+- A root `rust-toolchain.toml` works even without a manifest. The supported
+  `[toolchain]` fields are `channel` (required), `components` and `profile`.
+  The default profile includes both tools. Use `profile = "minimal"` for
+  explicit component selection. The worker combines both component lists
+  and rejects conflicting versions, custom paths and unsupported fields.
+
+Before starting Pi, the worker checks the selected compiler, Cargo and each
+requested tool. If any are missing it installs the toolchain into a private
+temporary rustup home inside the container and checks again. This requires
+network access to Rust distribution servers and counts against the worker
+timeout. Setup failures stop the job before any model calls. The installation
+lasts for that container only. Without either Rust declaration, the image's
+normal toolchain remains active.
+
+Rebuild both the supervisor and the worker image with
+`cargo build --locked --release -p linear-ticket-worker` and `./build-worker.sh`.
+The image includes rustfmt and Clippy for its bundled toolchain, so a job
+retaining a baseline without a manifest can use those tools after a rebuild.
+A new manifest on the base branch only applies to jobs using that new baseline.
+
+### PostgreSQL
+
+To request a disposable PostgreSQL database, add `services` alongside
+`tools` or use this standalone manifest.
 
 ```yaml
 version: 1
@@ -65,10 +112,8 @@ services:
     allow_create_database: true
 ```
 
-The supervisor reads the file from the job's recorded base commit, not from
-changes made by the worker. Without `.daemon/services.yml`, the worker runs
-without a managed service. The earlier root-level `.pipeline-worker.yml` path
-is not read. Only this schema is supported; database names are lowercase
+Without a PostgreSQL declaration, the worker runs without a managed service.
+The earlier root-level `.pipeline-worker.yml` path is ignored. Database names are lowercase
 ASCII identifiers (up to 63 characters, with digits and underscores after the
 first letter) and must not be reserved names. `allow_create_database` defaults
 to `false`; set it to `true` for tests such as `#[sqlx::test]` that create their

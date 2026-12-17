@@ -1,6 +1,7 @@
 //! Ticket worker. `run` is the host supervisor for one ticket. `worker` runs inside the
 //! container image and drives `pi` through the delivery-pipeline skills.
 
+mod rust_tools;
 mod service_manifest;
 mod service_runtime;
 mod supervisor;
@@ -81,7 +82,11 @@ fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, design, implementation] if mode == "worker" => {
-            worker::execute(design, implementation)
+            worker::execute(design, implementation, None)
+        }
+        [mode, design, implementation, tools] if mode == "worker" => {
+            let rust = serde_json::from_str::<rust_tools::RustSpec>(tools)?.validate()?;
+            worker::execute(design, implementation, Some(rust))
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;
