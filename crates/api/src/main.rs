@@ -40,25 +40,8 @@ struct Submission {
     ticket: String,
     #[serde(default = "default_source")]
     source: String,
-    #[serde(default, deserialize_with = "worker_config")]
+    #[serde(default, deserialize_with = "pipeline_core::config::optional_object")]
     config: Option<pipeline_core::config::Config>,
-}
-
-// An explicit config must be an object. Only omission selects the repository default.
-fn worker_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<pipeline_core::config::Config>, D::Error> {
-    struct ConfigObject;
-    impl<'de> serde::de::Visitor<'de> for ConfigObject {
-        type Value = pipeline_core::config::Config;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a worker configuration object")
-        }
-
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            Self::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-        }
-    }
-    d.deserialize_map(ConfigObject).map(Some)
 }
 
 fn default_source() -> String {
@@ -440,6 +423,7 @@ mod tests {
         assert_eq!(serde_json::to_value(job.config).unwrap(), body["config"]);
         for invalid in [
             json!("/tmp/services.yml"), json!(null), json!([1,null,{"node":{"version":"22"}}]),
+            json!({"version":1,"tools":{"node":["22","npm-ci"]}}),
             json!({"version":1,"tools":{"rust":{"components":["unknown"]}}}),
             json!({"version":1,"services":{"postgres":{"type":"postgres","version":16,"database":"postgres"}}}),
             json!({"version":1,"tools":{"bazel":{"version":"latest"}}}),

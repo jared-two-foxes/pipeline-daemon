@@ -17,6 +17,29 @@ const RESERVED_WORDS: &str = "all analyse analyze and any array as asc asymmetri
     session_user some symmetric system_user table then to trailing true union unique user using \
     variadic when where window with";
 
+// Serde also accepts positional sequences for structs. Require named fields
+// at each configuration boundary, retaining duplicate-key checks.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a configuration object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+}
+
+/// Omission selects the default. An explicit value must be an object.
+pub fn optional_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    object(d).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostgresSpec {
     pub database: String,
@@ -27,9 +50,17 @@ pub struct PostgresSpec {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     services: Option<Services>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     tools: Option<Tools>,
 }
 
@@ -42,6 +73,7 @@ pub struct WorkerSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Services {
+    #[serde(deserialize_with = "object")]
     postgres: Postgres,
 }
 
@@ -58,11 +90,23 @@ struct Postgres {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tools {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rust: Option<RustSpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub bazel: Option<Bazel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub node: Option<Node>,
 }
 
@@ -158,6 +202,7 @@ pub struct RustSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ToolchainFile {
     toolchain: Toolchain,
 }
@@ -376,4 +421,31 @@ fn validate_postgres(postgres: &Postgres) -> Result<()> {
         "Invalid or reserved database name in worker config"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_positional_settings_on_both_submission_paths() {
+        for text in [
+            r#"{"version":1,"tools":{"node":["22","npm-ci"]}}"#,
+            r#"{"version":1,"tools":{"bazel":["8.4.2"]}}"#,
+            r#"{"version":1,"tools":{"rust":["1.100.1",["rustfmt"]]}}"#,
+            r#"{"version":1,"services":{"postgres":["postgres",16,"app",false]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Config>(text).is_err());
+            assert!(parse(text).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_misplaced_toolchain_profile() {
+        assert!(RustSpec::from_toolchain(
+            "profile = 'minimal'\n[toolchain]\nchannel = '1.100.1'",
+            None
+        )
+        .is_err());
+    }
 }

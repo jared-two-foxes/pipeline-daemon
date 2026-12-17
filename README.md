@@ -140,16 +140,18 @@ tools:
     install: npm-ci
 ```
 
-The worker selects Node 22 with npm 10 or the image's default Node 24 with
-its bundled npm. The selection applies to both Pi skills and their checks.
+The worker selects Node 22 or 24 and verifies npm 12.2.3 on both versions
+before starting Pi. The selection applies to Pi skills and their checks.
 Omit `install` to verify Node and npm without changing dependencies.
 
 `install: npm-ci` runs `npm ci --include=dev --ignore-scripts --no-audit --no-fund`
 in the checkout before Pi starts. Each attempt uses the current `package.json`
 and `package-lock.json` and replaces the ignored `node_modules` directory.
+The worker rejects npm workspaces because cleanup can remove nested dependencies.
+It also rejects a root `npm-shrinkwrap.json`, which would override the lockfile.
 The worker refuses symlinked manifests, symlinked dependency directories,
 tracked dependencies and unignored dependency directories. Lifecycle scripts
-such as `prepare` are disabled. Include `node_modules/.bin/svelte-kit sync`
+in the project and its dependencies are disabled. Include `node_modules/.bin/svelte-kit sync`
 in the project checks if they need generated types before the first build.
 Use project scripts for testing and building. Browser binaries for Playwright,
 environment files and deployment credentials are outside this setup.
@@ -169,7 +171,9 @@ tools:
 Both pins must agree when present. The Linux worker selects GCC and G++ 14
 through `CC` and `CXX`, checks SDL2 and OpenGL development packages with
 `pkg-config`, and uses Bazelisk to download and verify the requested release.
-Bazelisk skips repository launch wrappers. Downloads require network access
+Preflight resolves Bazel outside the checkout and puts the verified binary
+first on Pi's `PATH` so project `.bazeliskrc` settings and launch wrappers
+cannot change the selection. Downloads require network access
 and count against the job timeout. Configure C++ flags and test targets in
 the project. Windows SDK and MSVC targets require a Windows build environment.
 

@@ -15,7 +15,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/scaffold \
  && /opt/scaffold/bin/pip install git+https://github.com/jared-two-foxes/scaffold.git \
- && npm install --prefix /opt/node22 node@22 npm@10 \
+ && npm install --prefix /opt/node22 node@22 \
  && /opt/node22/node_modules/.bin/node --version \
  && npm install --global @bazel/bazelisk@1.28.1 @earendil-works/pi-coding-agent
 
@@ -46,4 +46,6 @@ RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \
  && echo '{"packages":["/opt/delivery"]}' > /opt/pi-agent/settings.json \
  && chmod -R a+rX /opt/pi-agent
 COPY worker/delivery-ready.js /opt/pi-agent/extensions/delivery-ready.js
+RUN npm install --prefix /opt/npm npm@12.2.3
+ENV PATH="/opt/npm/node_modules/.bin:${PATH}"
 ENTRYPOINT ["/usr/local/bin/linear-ticket-worker"]
