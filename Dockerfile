@@ -1,6 +1,7 @@
 FROM rust:1-bookworm AS tools
 # Keep formatting available for retained jobs whose baseline predates tools manifests.
 RUN rustup component add rustfmt clippy && cargo fmt --version && cargo clippy --version
+RUN cargo install --locked sqlx-cli --version '=0.8.6' --no-default-features --features postgres,rustls
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

@@ -2,6 +2,7 @@
 //! container image and drives `pi` through the delivery-pipeline skills.
 
 mod decisions;
+mod migrations;
 mod rust_tools;
 mod service_manifest;
 mod service_runtime;
@@ -86,11 +87,17 @@ fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, design, implementation, rest @ ..] if mode == "worker-decisions" || mode == "worker" => {
+            let migrations = match rest {
+                [_, json] => Some(serde_json::from_str(json)?),
+                _ => None,
+            };
             let tools = match rest {
                 [] => tools::Tools::default(),
-                [spec] => {
+                [spec] | [spec, _] => {
                     let tools = serde_json::from_str::<tools::Tools>(spec)?;
-                    tools.validate()?;
+                    if !tools.is_empty() || migrations.is_none() {
+                        tools.validate()?;
+                    }
                     tools
                 }
                 _ => bail!("Invalid worker arguments"),
@@ -100,7 +107,7 @@ fn run_cli() -> Result<()> {
             } else {
                 Default::default()
             };
-            worker::execute(design, implementation, tools, decisions)
+            worker::execute(design, implementation, tools, migrations, decisions)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;

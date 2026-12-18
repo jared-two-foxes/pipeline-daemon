@@ -1,4 +1,4 @@
-//! Shared submission and repository worker configuration. No filesystem paths in queue data.
+//! Shared submission and repository worker configuration. No host paths in queue data.
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -44,6 +44,35 @@ pub fn optional_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 pub struct PostgresSpec {
     pub database: String,
     pub allow_create_database: bool,
+    pub migrations: Option<Migrations>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Migrations {
+    pub provider: String,
+    pub directory: String,
+    pub timeout_seconds: u64,
+}
+
+impl Migrations {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.provider == "sqlx", "Expected sqlx migration provider");
+        ensure!(
+            (1..=600).contains(&self.timeout_seconds),
+            "Migration timeout must be 1 to 600 seconds"
+        );
+        ensure!(
+            self.directory.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }),
+            "Invalid relative migration directory"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,6 +114,12 @@ struct Postgres {
     database: String,
     #[serde(default)]
     allow_create_database: bool,
+    #[serde(
+        default,
+        deserialize_with = "optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    migrations: Option<Migrations>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -278,7 +313,7 @@ fn next(parser: &mut Parser<impl Iterator<Item = char>>) -> Result<Event> {
 // Accept shallow maps, scalars and flat lists of simple strings. Reject YAML aliases, tags and
 // anchors before any expansion, as well as duplicate keys and extra documents.
 fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result<Value> {
-    ensure!(depth <= 3, "Unexpected nesting in worker config");
+    ensure!(depth <= 4, "Unexpected nesting in worker config");
     let mut map = Map::new();
     loop {
         let key = match next(parser)? {
@@ -305,6 +340,9 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
                     match value.as_str() {
                         "true" => Value::Bool(true),
                         "false" => Value::Bool(false),
+                        _ if key == "timeout_seconds" => {
+                            Value::from(value.parse::<u64>().context("Invalid timeout")?)
+                        }
                         "1" => Value::from(1),
                         "16" => Value::from(16),
                         _ => Value::String(value),
@@ -375,6 +413,7 @@ impl Config {
             postgres: self.0.services.map(|s| PostgresSpec {
                 database: s.postgres.database,
                 allow_create_database: s.postgres.allow_create_database,
+                migrations: s.postgres.migrations,
             }),
             tools: self.0.tools.unwrap_or_default(),
         }
@@ -407,6 +446,9 @@ fn validate_postgres(postgres: &Postgres) -> Result<()> {
         postgres.r#type == "postgres" && postgres.version == 16,
         "worker config requires version 1 and a Postgres 16 service"
     );
+    if let Some(migrations) = &postgres.migrations {
+        migrations.validate()?;
+    }
     let database = &postgres.database;
     ensure!(
         database.len() <= 63
