@@ -380,8 +380,14 @@ The worker acknowledges each retained reference individually. The daemon
 immediately records `consumed_at_attempt` and stops sending that answer, even
 if later checks fail. Acknowledgement confirms the presence of a tagged
 summary. It cannot establish semantic correctness or authorize publication.
-Missing acknowledgement blocks a successful delivery. Human questions still
-use `.scaffold/needs-input.md`.
+Missing acknowledgement blocks a successful delivery. During planning and execution,
+Pi calls the worker's `request_human_input` tool with a single `question` string
+(up to 8192 UTF-8 bytes). Include enough context to answer and omit secrets.
+The tool records the first question at `.scaffold/needs-input.md` and stops Pi.
+The worker treats this intentional abort as a pause. The next dispatch clears
+the marker before resuming with pending decisions. Rebuild the worker image
+with `./build-worker.sh` to install the tool. For an older job already blocked
+without a recorded question, requeue it on the updated worker to ask again.
 
 Upgrade Delivery first, then rebuild the worker image, daemon and API together.
 Stop older queue writers before upgrading. Existing unanswered questions are
