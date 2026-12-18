@@ -1,31 +1,17 @@
 //! In-process workload boundary inside an already isolated worker.
 use anyhow::{Context, Result};
 use pipeline_core::config::{Migrations, Tools};
-use std::path::Path;
-
-pub struct Workspace<'a> {
-    pub checkout: &'a Path,
-    pub work: &'a Path,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Outcome<T> {
-    Completed(T),
-    NeedsInput(String),
-}
-
-/// A single invocation. The caller supplies a fresh workload on resume.
-pub trait Workload {
-    type Output;
-    fn run(self, workspace: Workspace<'_>) -> Result<Outcome<Self::Output>>;
-}
+use workload_protocol::{Outcome, Workload, Workspace};
 
 pub fn execute<W: Workload>(
     workload: W,
     workspace: Workspace<'_>,
     tools: Tools,
     migrations: Option<Migrations>,
-) -> Result<Outcome<W::Output>> {
+) -> Result<Outcome<W::Output>>
+where
+    W::Error: Into<anyhow::Error>,
+{
     // Keep temporary installations alive through the entire invocation.
     let _tools = crate::tools::provision(tools, workspace.checkout)
         .context("Worker tool provisioning failed before workload")?;
@@ -34,7 +20,7 @@ pub fn execute<W: Workload>(
         crate::migrations::provision(workspace.checkout, &spec)?;
         eprintln!("pipeline-checkpoint database ready");
     }
-    workload.run(workspace)
+    workload.run(workspace).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -44,6 +30,7 @@ mod tests {
     struct Probe;
     impl Workload for Probe {
         type Output = String;
+        type Error = anyhow::Error;
 
         fn run(self, workspace: Workspace<'_>) -> Result<Outcome<String>> {
             let path = workspace.checkout.join("draft");
@@ -69,6 +56,43 @@ mod tests {
         };
         assert_eq!(invoke()?, Outcome::NeedsInput("Continue?".into()));
         assert_eq!(invoke()?, Outcome::Completed("retained".into()));
+        Ok(())
+    }
+
+    struct Report(std::io::Result<Outcome<usize>>);
+
+    impl Workload for Report {
+        type Output = usize;
+        type Error = std::io::Error;
+
+        fn run(self, _: Workspace<'_>) -> std::io::Result<Outcome<usize>> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn host_preserves_explicit_outcomes_and_invocation_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = Workspace {
+            work: dir.path(),
+            checkout: dir.path(),
+        };
+        let invoke = |report| execute(Report(report), workspace, Tools::default(), None);
+        for outcome in [
+            Outcome::Completed(42),
+            Outcome::NeedsInput("Proceed?".into()),
+            Outcome::Blocked {
+                reason: "missing service".into(),
+            },
+            Outcome::Failed {
+                reason: "invalid input".into(),
+            },
+            Outcome::Cancelled,
+        ] {
+            assert_eq!(invoke(Ok(outcome.clone()))?, outcome);
+        }
+        let error = invoke(Err(std::io::Error::other("lost contact"))).unwrap_err();
+        assert!(error.is::<std::io::Error>());
         Ok(())
     }
 }

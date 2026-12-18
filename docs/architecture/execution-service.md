@@ -8,17 +8,20 @@ Start with a logical module inside the existing host. A network service, separat
 
 ## Workload interface
 
-The [worker host](../../crates/worker/src/worker.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
+The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.rs) defines the borrowed workspace, typed outcomes and invocation trait. Both host and adapter import it directly. The [worker host](../../crates/worker/src/worker.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
 
 | Contract | Meaning |
 |---|---|
 | Completed(output) | The caller receives the workload's typed result. Its meaning belongs to that workload. |
 | NeedsInput(question) | Return control to the caller so it can route the question. Resume with a fresh invocation against retained state. |
-| Error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
+| Blocked { reason } | An external condition prevents progress. |
+| Failed { reason } | The workload explicitly reports failure. |
+| Cancelled | The workload confirms cancellation. |
+| Invocation error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
 
 The [Delivery Pipeline adapter](../../crates/worker/src/delivery_pipeline.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. Its entry point bridges the existing job files, result JSON and pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
 
-Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
+The current adapter produces completion, a question or an invocation error. The legacy process interface maps blocked, failed and cancelled reports to ordinary errors until a richer transport exists. Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
 
 ## What moves behind the interface?
 

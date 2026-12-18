@@ -1,5 +1,5 @@
 use crate::decisions::Decisions;
-use crate::worker::{self, Outcome, Workload, Workspace};
+use crate::worker;
 use crate::{capture, git, Checked, Job};
 use anyhow::{ensure, Context, Result};
 use pipeline_core::{
@@ -8,6 +8,7 @@ use pipeline_core::{
 };
 use serde::Deserialize;
 use std::{fs, path::Path, process::Command};
+use workload_protocol::{Outcome, Workload, Workspace};
 
 #[derive(Deserialize)]
 struct Feature {
@@ -168,6 +169,9 @@ pub fn execute(
     let checked = match worker::execute(adapter, workspace, tools, migrations)? {
         Outcome::Completed(checked) => checked,
         Outcome::NeedsInput(question) => return Err(NeedsInput(question).into()),
+        Outcome::Blocked { reason } => anyhow::bail!("Delivery blocked: {reason}"),
+        Outcome::Failed { reason } => anyhow::bail!("Delivery failed: {reason}"),
+        Outcome::Cancelled => anyhow::bail!("Delivery cancelled"),
     };
     let pending = work.join("result.json.tmp");
     fs::write(&pending, serde_json::to_vec_pretty(&checked)?)?;
@@ -184,6 +188,7 @@ struct DeliveryPipeline<'a> {
 
 impl Workload for DeliveryPipeline<'_> {
     type Output = Checked;
+    type Error = anyhow::Error;
 
     fn run(self, workspace: Workspace<'_>) -> Result<Outcome<Checked>> {
         match self.deliver(workspace) {

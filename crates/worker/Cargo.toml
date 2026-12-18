@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+workload-protocol = { path = "../workload-protocol" }
 anyhow = "1"
 getrandom = "0.4"
 pipeline-core = { path = "../pipeline-core" }

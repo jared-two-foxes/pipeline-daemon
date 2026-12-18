@@ -453,6 +453,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "workload-protocol",
 ]
 
 [[package]]
@@ -1115,6 +1116,10 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "workload-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "writeable"
