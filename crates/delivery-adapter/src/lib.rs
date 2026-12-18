@@ -1,12 +1,12 @@
 use crate::decisions::Decisions;
-use crate::worker;
-use crate::{capture, git, Checked, Job};
+mod decisions;
 use anyhow::{ensure, Context, Result};
+use pipeline_core::process::{capture, git, sha};
 use pipeline_core::{
     input::{read_input_request, NeedsInput},
     process::run,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, process::Command};
 use workload_protocol::{Outcome, Workload, Workspace};
 
@@ -74,7 +74,7 @@ fn notes(answer: Option<&str>, review: Option<&str>, requirements: Option<&str>)
 
 fn run_skill_or_ask(
     checkout: &Path,
-    job: &Job,
+    job: &DeliveryJob,
     model: &str,
     skill: &str,
     objective: &str,
@@ -115,7 +115,7 @@ fn run_pi(command: &mut Command, model: &str, prompt: &str) -> Result<()> {
 
 // Best effort only. Reading progress must never replace the original failure
 // or grant permission to publish a commit.
-fn report_checkpoint(checkout: &Path, job: &Job) {
+fn report_checkpoint(checkout: &Path, job: &DeliveryJob) {
     if let Ok(commit) = capture(
         Command::new("node")
             .args([
@@ -127,7 +127,7 @@ fn report_checkpoint(checkout: &Path, job: &Job) {
             ])
             .current_dir(checkout),
     ) {
-        if crate::sha(&commit) {
+        if sha(&commit) {
             eprintln!("pipeline-task-commit {commit}");
         }
     }
@@ -142,48 +142,30 @@ fn finish_skill(checkout: &Path, outcome: Result<()>) -> Result<()> {
     outcome
 }
 
-pub fn execute(
-    design_model: &str,
-    implementation_model: &str,
-    tools: crate::tools::Tools,
-    migrations: Option<pipeline_core::config::Migrations>,
-    dispatch: pipeline_core::decisions::Dispatch,
-) -> Result<()> {
-    let work = Path::new("/job");
-    let checkout = work.join("repo");
-    let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
-    ensure!(
-        capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
-        "Checkout is on a different branch"
-    );
-    let adapter = DeliveryPipeline {
-        design_model,
-        implementation_model,
-        dispatch,
-        job,
-    };
-    let workspace = Workspace {
-        work,
-        checkout: &checkout,
-    };
-    let checked = match worker::execute(adapter, workspace, tools, migrations)? {
-        Outcome::Completed(checked) => checked,
-        Outcome::NeedsInput(question) => return Err(NeedsInput(question).into()),
-        Outcome::Blocked { reason } => anyhow::bail!("Delivery blocked: {reason}"),
-        Outcome::Failed { reason } => anyhow::bail!("Delivery failed: {reason}"),
-        Outcome::Cancelled => anyhow::bail!("Delivery cancelled"),
-    };
-    let pending = work.join("result.json.tmp");
-    fs::write(&pending, serde_json::to_vec_pretty(&checked)?)?;
-    fs::rename(pending, work.join("result.json"))?;
-    Ok(())
+#[derive(Deserialize, Serialize)]
+pub struct Checked {
+    pub ticket: String,
+    pub branch: String,
+    pub baseline: String,
+    pub head: String,
+    pub status: String,
+    pub evidence: String,
+    pub checks: serde_json::Value,
 }
 
-struct DeliveryPipeline<'a> {
-    design_model: &'a str,
-    implementation_model: &'a str,
-    dispatch: pipeline_core::decisions::Dispatch,
-    job: Job,
+/// Delivery-specific inputs projected from the supervisor's job snapshot.
+pub struct DeliveryJob {
+    pub repository: String,
+    pub ticket: String,
+    pub branch: String,
+    pub baseline: String,
+}
+
+pub struct DeliveryPipeline<'a> {
+    pub design_model: &'a str,
+    pub implementation_model: &'a str,
+    pub dispatch: pipeline_core::decisions::Dispatch,
+    pub job: DeliveryJob,
 }
 
 impl Workload for DeliveryPipeline<'_> {

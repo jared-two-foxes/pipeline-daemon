@@ -1,36 +1,26 @@
-//! In-process workload boundary inside an already isolated worker.
-use anyhow::{Context, Result};
-use pipeline_core::config::{Migrations, Tools};
+//! Run one workload while holding its prepared environment alive.
 use workload_protocol::{Outcome, Workload, Workspace};
 
-pub fn execute<W: Workload>(
+/// Preparation may return a resource guard. It is released after the workload
+/// reports an outcome or returns an error. Failed setup prevents invocation.
+pub fn execute<W: Workload, Guard>(
     workload: W,
     workspace: Workspace<'_>,
-    tools: Tools,
-    migrations: Option<Migrations>,
-) -> Result<Outcome<W::Output>>
-where
-    W::Error: Into<anyhow::Error>,
-{
-    // Keep temporary installations alive through the entire invocation.
-    let _tools = crate::tools::provision(tools, workspace.checkout)
-        .context("Worker tool provisioning failed before workload")?;
-    eprintln!("pipeline-checkpoint tools ready");
-    if let Some(spec) = migrations {
-        crate::migrations::provision(workspace.checkout, &spec)?;
-        eprintln!("pipeline-checkpoint database ready");
-    }
-    workload.run(workspace).map_err(Into::into)
+    prepare: impl FnOnce(&Workspace<'_>) -> Result<Guard, W::Error>,
+) -> Result<Outcome<W::Output>, W::Error> {
+    let _environment = prepare(&workspace)?;
+    workload.run(workspace)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Result;
 
     struct Probe;
     impl Workload for Probe {
         type Output = String;
-        type Error = anyhow::Error;
+        type Error = std::io::Error;
 
         fn run(self, workspace: Workspace<'_>) -> Result<Outcome<String>> {
             let path = workspace.checkout.join("draft");
@@ -52,7 +42,7 @@ mod tests {
                 work: dir.path(),
                 checkout: &checkout,
             };
-            execute(Probe, workspace, Tools::default(), None)
+            execute(Probe, workspace, |_| Ok(()))
         };
         assert_eq!(invoke()?, Outcome::NeedsInput("Continue?".into()));
         assert_eq!(invoke()?, Outcome::Completed("retained".into()));
@@ -77,7 +67,7 @@ mod tests {
             work: dir.path(),
             checkout: dir.path(),
         };
-        let invoke = |report| execute(Report(report), workspace, Tools::default(), None);
+        let invoke = |report| execute(Report(report), workspace, |_| Ok(()));
         for outcome in [
             Outcome::Completed(42),
             Outcome::NeedsInput("Proceed?".into()),
@@ -92,7 +82,48 @@ mod tests {
             assert_eq!(invoke(Ok(outcome.clone()))?, outcome);
         }
         let error = invoke(Err(std::io::Error::other("lost contact"))).unwrap_err();
-        assert!(error.is::<std::io::Error>());
+        assert_eq!(error.to_string(), "lost contact");
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_guard_outlives_invocation_and_drops_on_error() -> Result<()> {
+        struct CheckGuard;
+        impl Workload for CheckGuard {
+            type Output = ();
+            type Error = std::io::Error;
+
+            fn run(self, workspace: Workspace<'_>) -> Result<Outcome<()>> {
+                assert!(workspace.checkout.exists());
+                Err(std::io::Error::other("interrupted"))
+            }
+        }
+
+        let guard = tempfile::tempdir()?;
+        let path = guard.path().to_owned();
+        let workspace = Workspace {
+            checkout: &path,
+            work: &path,
+        };
+        let error = execute(CheckGuard, workspace, |_| Ok(guard)).unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_failure_prevents_invocation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let workspace = Workspace {
+            checkout: dir.path(),
+            work: dir.path(),
+        };
+        let error = execute(Probe, workspace, |_| {
+            Err::<(), _>(std::io::Error::other("setup"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "setup");
+        assert!(!dir.path().join("draft").exists());
         Ok(())
     }
 }

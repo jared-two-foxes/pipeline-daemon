@@ -1,4 +1,4 @@
-use crate::{capture, Job};
+use crate::{capture, DeliveryJob};
 use anyhow::Result;
 use pipeline_core::decisions::{Dispatch, ACK_PREFIX};
 use std::{path::Path, process::Command};
@@ -8,7 +8,7 @@ pub(crate) struct Decisions(pub Dispatch);
 impl Decisions {
     // Reconcile before prompting too, in case a previous process died between
     // persisting context and notifying the daemon.
-    pub(crate) fn reconcile(&mut self, checkout: &Path, job: &Job) -> Result<()> {
+    pub(crate) fn reconcile(&mut self, checkout: &Path, job: &DeliveryJob) -> Result<()> {
         if self.0.pending.is_empty() {
             return Ok(());
         }

@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+delivery-adapter = { path = "../delivery-adapter" }
+execution-host = { path = "../execution-host" }
 workload-protocol = { path = "../workload-protocol" }
 anyhow = "1"
 getrandom = "0.4"

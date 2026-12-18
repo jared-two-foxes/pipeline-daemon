@@ -8,7 +8,20 @@ Start with a logical module inside the existing host. A network service, separat
 
 ## Workload interface
 
-The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.rs) defines the borrowed workspace, typed outcomes and invocation trait. Both host and adapter import it directly. The [worker host](../../crates/worker/src/worker.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
+Cargo dependencies for the implemented path point from the binary to both libraries. CI checks the transitive build and runtime dependencies for forbidden edges.
+
+```mermaid
+flowchart TD
+    B[linear-ticket-worker] --> H[execution-host]
+    B --> A[delivery-adapter]
+    B --> P[workload-protocol]
+    H --> P
+    A --> P
+    A --> C[pipeline-core]
+    B --> C
+```
+
+The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.rs) defines the borrowed workspace, typed outcomes and invocation trait. Both host and adapter import it directly. The [worker host](../../crates/execution-host/src/lib.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
 
 | Contract | Meaning |
 |---|---|
@@ -19,7 +32,7 @@ The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.r
 | Cancelled | The workload confirms cancellation. |
 | Invocation error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
 
-The [Delivery Pipeline adapter](../../crates/worker/src/delivery_pipeline.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. Its entry point bridges the existing job files, result JSON and pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
+The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and translates the outcome to the existing result JSON or pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
 
 The current adapter produces completion, a question or an invocation error. The legacy process interface maps blocked, failed and cancelled reports to ordinary errors until a richer transport exists. Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
 
@@ -29,7 +42,7 @@ The current adapter produces completion, a question or an invocation error. The 
 |---|---|
 | [Supervisor](../../crates/worker/src/supervisor.rs) | Move checkout preparation and branch synchronization to Workspace Manager. Keep bundle identity checks at artifact handoff. Move draft creation to Publisher. |
 | [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Environment Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
-| [Delivery adapter](../../crates/worker/src/delivery_pipeline.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
+| [Delivery adapter](../../crates/delivery-adapter/src/lib.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
 
 ## Internal boundaries
 

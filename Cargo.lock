@@ -120,6 +120,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "delivery-adapter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pipeline-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "workload-protocol",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -144,6 +156,14 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "execution-host"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "workload-protocol",
 ]
 
 [[package]]
@@ -448,6 +468,8 @@ name = "linear-ticket-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "delivery-adapter",
+ "execution-host",
  "getrandom 0.4.3",
  "pipeline-core",
  "serde",

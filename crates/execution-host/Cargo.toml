@@ -1,0 +1,11 @@
+[package]
+name = "execution-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+workload-protocol = { path = "../workload-protocol" }
+
+[dev-dependencies]
+tempfile = "3"
