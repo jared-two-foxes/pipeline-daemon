@@ -125,6 +125,7 @@ pub struct Unit<'a> {
     pub source: &'a str,
     pub ticket: &'a str,
     pub config: Option<pipeline_core::config::Config>,
+    pub decisions: bool,
 }
 
 pub fn execute(
@@ -134,7 +135,12 @@ pub fn execute(
     review_model: Option<&str>,
     publish: bool,
 ) -> Result<()> {
-    let Unit { repository, base, source, ticket, config } = unit;
+    let Unit { repository, base, source, ticket, config, decisions } = unit;
+    let payload = if decisions {
+        let input: pipeline_core::decisions::Dispatch = serde_json::from_reader(std::io::stdin().lock())?;
+        ensure!(!input.pending.is_empty() && input.nonce.len() == 32, "Missing decision payload");
+        Some(serde_json::to_vec(&input)?)
+    } else { None };
     validate_inputs(repository, source, ticket)?;
     validate_base(base)?;
     let work_source = pipeline_core::source::lookup(source)?;
@@ -279,12 +285,15 @@ pub fn execute(
     }
     lock.prepare_service(service_spec.postgres)?;
     lock.configure_worker(&mut command);
+    if decisions {
+        command.arg("--interactive").stdin(std::process::Stdio::piped());
+    }
     lock.worker_may_be_running = true;
     command.args([
         "--mount",
         &format!("type=bind,src={},dst=/job", work.display()),
         &image,
-        "worker",
+        if decisions { "worker-decisions" } else { "worker" },
         design_model,
         implementation_model,
     ]);
@@ -292,7 +301,13 @@ pub fn execute(
     if !service_spec.tools.is_empty() {
         command.arg(serde_json::to_string(&service_spec.tools)?);
     }
-    let status = command.status().context("Starting docker")?;
+    let mut child = command.spawn().context("Starting docker")?;
+    let sent = payload.map(|bytes| {
+        use std::io::Write;
+        child.stdin.take().expect("piped decision input").write_all(&bytes)
+    });
+    let status = child.wait().context("Waiting for docker")?;
+    sent.transpose().context("Sending operator decisions")?;
     if lock.worker_exited(status)? {
         let question = read_input_request(&work.join("repo"))?
             .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());

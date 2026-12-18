@@ -104,7 +104,9 @@ impl Trace {
     pub fn hint(&mut self, line: &str) {
         use Stage::*;
         let text = line.to_ascii_lowercase();
-        let issue = if text.contains("set implementation_model") {
+        let issue = if text.contains("operator decision missing from retained context") {
+            (Execution, "Pending operator decision was not recorded in a design or task receipt")
+        } else if text.contains("set implementation_model") {
             (Startup, "The implementation model is missing")
         } else if text.contains("set linear_api_key") {
             (Startup, "The Linear source credential is missing")

@@ -11,6 +11,10 @@ const cwd = process.cwd();
 const feature = await scaffoldFeatureOrNull(cwd, ticket);
 if (operation === 'state') {
   console.log(JSON.stringify(feature));
+} else if (operation === 'decisions') {
+  const { retainedDecisions } = await import('./src/lib/evidence/operator-decisions.mjs');
+  console.log(JSON.stringify(await retainedDecisions(cwd, feature,
+    { ticket, branch, baseline }, process.argv.slice(6))));
 } else if (operation === 'last-checkpoint') {
   if (feature?.branch === branch && feature.base === baseline) {
     const commit = ledgerCheckpoints(feature).at(-1)?.commit;

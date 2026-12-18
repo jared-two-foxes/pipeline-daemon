@@ -248,8 +248,8 @@ If a worker reports `Approved design digest mismatch` and the saved design
 reference is the literal `sha256:context`, rebuild the worker image and submit
 a fresh job. The new image resolves the shorthand during initialization only;
 it does not repair existing ledgers. Do not edit `.scaffold` or requeue the old
-job for this error. If you already answered a question, keep the job’s
-`operator-answer.md` from its state directory for reference.
+job for this error. If you already answered a question, use `pipeline-daemon decisions JOB_ID`
+to read its history before switching state directories.
 
 For an isolated daemon retry, use a new image tag and new state paths. From the
 repository root in the same shell you use for daemon settings and credentials:
@@ -332,11 +332,43 @@ and the job enters `awaiting_input`. The daemon logs the question, stores it in
 target/release/pipeline-daemon answer JOB_ID 'Use the release branch.'
 ```
 
-The answer requeues the job and is included in the prompt for every later attempt
-of that job. Only an `awaiting_input` job can be answered. The worker prompt asks
-the model to write `.scaffold/needs-input.md` before it stops. Rebuild the worker
-image after upgrading so the prompt and exit handling are included. If the model
-stops without writing that file, the job is blocked as before.
+### Operator decisions
+
+Each question has an ID within its job. Status shows the current question in
+`detail`, its ID in `pending_input`, the total `decision_count` and any
+`pending_decision_ids` awaiting acknowledgement. Answer text is available
+only through explicit history reads. Protect the queue directory and history
+like other sensitive job data. Never put secrets in an answer.
+
+```sh
+target/release/pipeline-daemon status 1
+target/release/pipeline-daemon decisions 1
+# Answer question 2 of job 1. A stale question ID fails without requeueing.
+target/release/pipeline-daemon answer 1 2 'Return IDs only.'
+```
+
+The original `answer JOB_ID TEXT` form answers the current question. Prefer
+the ID form in clients. Answering moves the decision from `requested` to
+`pending` and requeues the job. A failed startup or an unacknowledged run
+leaves it pending. More questions can coexist with earlier pending answers.
+
+The daemon sends only pending decisions through worker stdin. The worker
+checks the current Scaffold design and recorded task contexts before prompting
+and after each skill. Delivery records the decision reference alongside a
+summary of its effect. Continuations use structured `contextUpdates`.
+The worker acknowledges each retained reference individually. The daemon
+immediately records `consumed_at_attempt` and stops sending that answer, even
+if later checks fail. Acknowledgement confirms the presence of a tagged
+summary. It cannot establish semantic correctness or authorize publication.
+Missing acknowledgement blocks a successful delivery. Human questions still
+use `.scaffold/needs-input.md`.
+
+Upgrade Delivery first, then rebuild the worker image, daemon and API together.
+Stop older queue writers before upgrading. Existing unanswered questions are
+imported. Old answers with no known question have null question and request
+attempt. Jobs already done or awaiting review archive those answers. Other
+legacy answers remain pending until acknowledged. Keep a backup before
+downgrading because older binaries cannot preserve decision history.
 
 Run the daemon in the foreground under a service manager. SIGTERM and SIGINT
 stop dispatch and drain the current job when sent to the daemon process.
@@ -372,7 +404,7 @@ Only known events and recognized failure descriptions are retained in the log.
 Messages inferred from worker output are hints. If the cause is unknown,
 inspect the daemon terminal or service journal for the original output.
 Keep those streams private. They can contain sensitive data, as can the
-existing CLI answer and input question fields.
+decision history and input questions.
 
 After a ticket run succeeds, the daemon looks for a pull request from
 `ticket-worker/<ticket>` into the base branch. If one exists, the job waits in
@@ -407,6 +439,7 @@ All endpoints need `Authorization: Bearer $PIPELINE_API_TOKEN`.
 | --- | --- |
 | `GET /v1/jobs?state=awaiting_input` | Jobs, optionally filtered by state. |
 | `GET /v1/jobs/{id}` | One job's status. |
+| `GET /v1/jobs/{id}/decisions` | Read full decision history, including answer text, with the API bearer token. |
 | `POST /v1/jobs/{id}/answer` | Answer a question (`{"answer": "..."}`). |
 | `POST /v1/jobs/{id}/feedback` | Direct feedback while a PR is open (`{"feedback": "..."}`). |
 | `GET /v1/jobs/{id}/feedback` | Pending feedback and the review item keys already handled. |
@@ -524,12 +557,13 @@ returns one job, or HTTP 404 if it does not exist. Each job includes `id`,
 `awaiting_input` has the model's question in `detail`.
 
 Answer a question with `POST /v1/jobs/{id}/answer`. The body is a JSON object
-with a non-empty `answer` string of at most 8 KiB, and the request must use
+with an optional numeric `decision_id` matching `pending_input` and a non-empty
+`answer` string of at most 8 KiB. The request must use
 `Content-Type: application/json`. A successful answer returns HTTP 200 with
 `"state":"queued"`, and the job is retried with the answer. Responses:
 
 - 404: no job has that ID.
-- 409: the job is not `awaiting_input`, including a second answer to the same question.
+- 409: the job is not `awaiting_input`, or the supplied question ID is stale.
 - 400: the body is malformed, has unknown fields, or the answer is empty or too long.
 
 ```sh

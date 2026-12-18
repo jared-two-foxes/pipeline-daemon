@@ -1,6 +1,7 @@
 //! The persistent job queue. The daemon, the REST API, and the CLI all share this state through
 //! `PIPELINE_DAEMON_STATE/queue.json`, guarded by a file lock.
 
+use crate::decisions::{token, Decision, Status};
 use crate::diagnostics::{Attempt, Trace};
 use crate::feedback::{render, FeedbackItem, MAX_FEEDBACK_BYTES};
 use crate::validate::{validate_base, validate_inputs};
@@ -55,9 +56,10 @@ pub struct Job {
     #[serde(default)]
     pub attempt_history: Vec<Attempt>,
     pub detail: Option<String>,
-    /// Operator answer to the most recent question, passed to every later attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
+    #[serde(default, rename = "answer", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_answer: Option<String>,
+    #[serde(default)]
+    pub decisions: Vec<Decision>,
     #[serde(default)]
     pub kind: JobKind,
     /// Pull request for this ticket, polled until it is merged or closed.
@@ -191,6 +193,7 @@ pub enum AnswerError {
     Invalid(String),
     NotFound,
     NotAwaiting,
+    Stale,
 }
 
 impl std::fmt::Display for AnswerError {
@@ -198,6 +201,7 @@ impl std::fmt::Display for AnswerError {
         match self {
             Self::Invalid(message) => f.write_str(message),
             Self::NotFound => f.write_str("No job has that ID"),
+            Self::Stale => f.write_str("The outstanding question has changed"),
             Self::NotAwaiting => f.write_str("Only a job awaiting input can be answered"),
         }
     }
@@ -220,6 +224,9 @@ pub struct JobStatus {
     pub pull_number: Option<u64>,
     pub revisions: u64,
     pub revision_pending: bool,
+    pub decision_count: usize,
+    pub pending_input: Option<u64>,
+    pub pending_decision_ids: Vec<u64>,
     pub last_attempt: Option<Attempt>,
 }
 
@@ -234,6 +241,9 @@ impl From<&Job> for JobStatus {
             kind: job.kind,
             state: job.state,
             attempts: job.attempts,
+            decision_count: job.decisions.len(),
+            pending_input: job.requested().map(|d| d.id),
+            pending_decision_ids: job.pending_ids(),
             last_attempt: job.attempt_history.last().cloned(),
             detail: job.detail.clone(),
             pull_number: job.pull_number,
@@ -273,6 +283,7 @@ fn queue_revision(jobs: &mut Jobs, id: u64, limit: u64) -> Result<()> {
         entry.detail = None;
     }
     if limit_reached {
+        entry.request_input();
         let detail = entry.detail.clone().unwrap_or_default();
         emit(jobs, id, EventKind::NeedsInput, detail);
     }
@@ -377,6 +388,9 @@ impl Queue {
             Err(error) => return Err(error).context("Opening queue state"),
         };
         migrate_legacy_feedback(&mut state);
+        for job in &mut state.jobs {
+            job.migrate_decisions();
+        }
         let result = operation(&mut state)?;
         if write {
             let mut file = NamedTempFile::new_in(&self.directory)?;
@@ -430,7 +444,8 @@ impl Queue {
                 attempts: 0,
                 attempt_history: Vec::new(),
                 detail: None,
-                answer: None,
+                legacy_answer: None,
+                decisions: Vec::new(),
                 kind: JobKind::Ticket,
                 pull_number: None,
                 revisions: 0,
@@ -458,6 +473,10 @@ impl Queue {
     }
 
     pub fn answer(&self, id: u64, text: &str) -> Result<()> {
+        self.answer_decision(id, None, text)
+    }
+
+    pub fn answer_decision(&self, id: u64, expected: Option<u64>, text: &str) -> Result<()> {
         let text = text.trim();
         if text.is_empty() {
             return Err(AnswerError::Invalid("Answer must not be empty".into()).into());
@@ -472,7 +491,14 @@ impl Queue {
             if job.state != State::AwaitingInput {
                 return Err(AnswerError::NotAwaiting.into());
             }
-            job.answer = Some(text.to_owned());
+            let decision = job.decisions.last_mut().filter(|d| d.status == Status::Requested)
+                .context("Missing outstanding question")?;
+            if expected.is_some_and(|id| id != decision.id) {
+                return Err(AnswerError::Stale.into());
+            }
+            decision.answer = Some(text.to_owned());
+            decision.status = Status::Pending;
+            decision.reference = Some(token()?);
             job.state = State::Queued;
             job.detail = None;
             // An answer is an operator decision, so it starts a fresh round budget.
@@ -544,7 +570,21 @@ impl Queue {
             };
             job.state = State::Running;
             job.attempts += 1;
+            for decision in &mut job.decisions {
+                if decision.status == Status::Pending && decision.reference.is_none() {
+                    decision.reference = Some(token()?);
+                }
+            }
             Ok(Some(job.clone()))
+        })
+    }
+
+    /// Persist before dispatch finishes so interruption cannot resurrect an acknowledged answer.
+    pub fn acknowledge(&self, id: u64, attempt: u64, ids: &[u64]) -> Result<()> {
+        self.access(true, |jobs| {
+            let job = jobs.jobs.iter_mut().find(|j| j.id == id).context("Unknown job")?;
+            ensure!(job.state == State::Running && job.attempts == attempt, "Stale decision acknowledgement");
+            job.consume(ids)
         })
     }
 
@@ -565,6 +605,7 @@ impl Queue {
             entry.state = state;
             entry.detail = Some(if state == State::Blocked { attempt.reason.clone() } else { detail });
             entry.attempt_history.push(attempt);
+            if state == State::AwaitingInput { entry.request_input(); }
             if let Some(number) = pull_number {
                 entry.pull_number = Some(number);
             }
@@ -724,7 +765,8 @@ mod tests {
             attempts: 1,
             attempt_history: Vec::new(),
             detail: Some("Which branch?".into()),
-            answer: answer.map(str::to_owned),
+            legacy_answer: answer.map(str::to_owned),
+            decisions: Vec::new(),
             kind: JobKind::Ticket,
             pull_number: None,
             revisions: 0,
@@ -747,8 +789,36 @@ mod tests {
         queue.answer(1, "  Use release  ").unwrap();
         let job = stored(&queue);
         assert!(job.state == State::Queued);
-        assert_eq!(job.answer.as_deref(), Some("Use release"));
+        assert_eq!(job.decisions[0].answer.as_deref(), Some("Use release"));
         assert!(job.detail.is_none());
+    }
+
+    #[test]
+    fn legacy_answer_and_new_question_remain_distinct_across_interruption() {
+        let (_directory, queue) = queue_with(State::AwaitingInput, Some("legacy decision"));
+        let old = stored(&queue);
+        assert_eq!(old.pending_ids(), [1]);
+        assert_eq!(old.requested().unwrap().id, 2);
+        assert_eq!(old.decisions[0].requested_at_attempt, None);
+        queue.answer_decision(1, Some(2), "new decision").unwrap();
+        let claimed = queue.claim().unwrap().unwrap();
+        assert_eq!(claimed.pending().unwrap().len(), 2);
+        assert!(queue.acknowledge(1, claimed.attempts - 1, &[1]).is_err());
+        queue.acknowledge(1, claimed.attempts, &[1]).unwrap();
+        queue.recover_interrupted().unwrap();
+        queue.requeue(1).unwrap();
+        let retry = queue.claim().unwrap().unwrap();
+        assert_eq!(retry.pending_ids(), [2]);
+        assert_eq!(retry.decisions[1].reference, claimed.decisions[1].reference);
+        assert_eq!(retry.decisions[0].consumed_at_attempt, Some(claimed.attempts));
+    }
+
+    #[test]
+    fn completed_legacy_answers_are_archived() {
+        let (_directory, queue) = queue_with(State::Done, Some("legacy decision"));
+        let job = stored(&queue);
+        assert!(job.pending_ids().is_empty());
+        assert_eq!(job.decisions[0].status, Status::Archived);
     }
 
     #[test]
@@ -766,7 +836,7 @@ mod tests {
         let (_directory, queue) = queue_with(State::Queued, None);
         let text = fs::read_to_string(queue.directory.join("queue.json")).unwrap();
         assert!(!text.contains("answer"));
-        assert!(stored(&queue).answer.is_none());
+        assert!(stored(&queue).decisions.is_empty());
     }
 
     #[test]

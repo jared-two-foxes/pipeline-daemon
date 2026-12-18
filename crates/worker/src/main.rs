@@ -1,6 +1,7 @@
 //! Ticket worker. `run` is the host supervisor for one ticket. `worker` runs inside the
 //! container image and drives `pi` through the delivery-pipeline skills.
 
+mod decisions;
 mod rust_tools;
 mod service_manifest;
 mod service_runtime;
@@ -84,23 +85,34 @@ fn main() {
 fn run_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode, design, implementation] if mode == "worker" => {
-            worker::execute(design, implementation, tools::Tools::default())
-        }
-        [mode, design, implementation, tools] if mode == "worker" => {
-            let spec = serde_json::from_str::<tools::Tools>(tools)?;
-            spec.validate()?;
-            worker::execute(design, implementation, spec)
+        [mode, design, implementation, rest @ ..] if mode == "worker-decisions" || mode == "worker" => {
+            let tools = match rest {
+                [] => tools::Tools::default(),
+                [spec] => {
+                    let tools = serde_json::from_str::<tools::Tools>(spec)?;
+                    tools.validate()?;
+                    tools
+                }
+                _ => bail!("Invalid worker arguments"),
+            };
+            let decisions = if mode == "worker-decisions" {
+                serde_json::from_reader(std::io::stdin().lock())?
+            } else {
+                Default::default()
+            };
+            worker::execute(design, implementation, tools, decisions)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;
             let mut model = None;
             let mut publish = false;
+            let mut decisions = false;
             let mut config = None;
             let mut options = rest.iter();
             while let Some(argument) = options.next() {
                 match argument.as_str() {
                     "--publish" => publish = true,
+                    "--decisions" => decisions = true,
                     "--config-json" if config.is_none() => {
                         let text = options.next().context("--config-json needs a worker config")?;
                         config = Some(serde_json::from_str(text).context("Invalid worker config")?);
@@ -123,6 +135,7 @@ fn run_cli() -> Result<()> {
                     source,
                     ticket,
                     config,
+                    decisions,
                 },
                 model.unwrap_or(&implementation),
                 &implementation,
