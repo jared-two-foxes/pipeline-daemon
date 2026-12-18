@@ -25,15 +25,18 @@ Only this in-process boundary is implemented. The sections below describe the ta
 | Current location | Proposed split |
 |---|---|
 | [Supervisor](../../crates/worker/src/supervisor.rs) | Move checkout preparation and branch synchronization to Workspace Manager. Keep bundle identity checks at artifact handoff. Move draft creation to Publisher. |
-| [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Runtime Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
+| [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Environment Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
 | [Delivery adapter](../../crates/worker/src/delivery_pipeline.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
 
 ## Internal boundaries
+
+See [Execution data flows](execution-data.md) for the proposed contracts, retention rules and worked example.
 
 ```mermaid
 flowchart TD
     D[Daemon] <-->|Dispatch and status| C[Execution coordinator]
     C <-->|Lease and baseline| W[Workspace Manager]
+    C <-->|Requirements and bindings| E[Environment Manager]
     C <-->|Allocation and release| R[Runtime Manager]
     C <-->|Invoke in allocated runtime| P[Delivery adapter]
     P <-->|Problem and outcome| L[Delivery Pipeline]
@@ -44,7 +47,8 @@ flowchart TD
 |---|---|---|
 | Execution coordinator | Dispatch to execution mapping, accepted request, resource handles, observed outcome and outstanding cleanup | One execution plus its recovery history |
 | Workspace Manager | Workspace identity, selected baseline, exclusive writer and restoration point | Across executions of the same delivery |
-| Runtime Manager | Allocation, service readiness, process liveness and confirmed removal | One execution by default |
+| Environment Manager | Resolved requirements, tools, service readiness and release | Service lifetime under the requested policy |
+| Runtime Manager | Compute allocation, isolation, process liveness and confirmed removal | One execution by default |
 | Delivery Pipeline | Delivery identity, resumable implementation state, decisions and validity of the result | Across executions and revisions |
 | Artifact Store | Stored bytes, digest, availability and retention | Independent of workspace and runtime |
 
@@ -55,7 +59,7 @@ The coordinator sequences these owners. It never selects a task, schedules a rep
 | Operation | Meaning |
 |---|---|
 | Start | Accept a dispatch ID, stable creation key, problem snapshot, repository, submitted configuration and policy. Persist the request before allocating resources. Return an execution ID. |
-| Resume | Accept a fresh dispatch ID and prior execution reference, including delivery ID when assigned, plus any correlated answer or feedback. Use the same run path as start. |
+| Resume | Accept a fresh dispatch ID and opaque continuation reference, plus any correlated answer or feedback. Use the same run path as start. |
 | Status | Look up by execution ID or dispatch ID after a lost acknowledgement. Return the last confirmed facts, pending obligations and optional progress. |
 | Cancel | Record the stop request, prevent further launch, stop active writers and reconcile their effects. Repeated requests are safe. |
 
@@ -72,7 +76,7 @@ Replaying an identical dispatch returns its original execution. Reject conflicti
 
 ## Recovery is part of the contract
 
-Keep three facts separate in status. Delivery reports what it achieved. Execution reports whether the result or continuation is durable. Runtime and workspace receipts establish whether resources can be reused. A single success flag would lose information.
+Keep three facts separate in status. Delivery reports what it achieved. Execution reports whether the result or continuation is durable. Runtime, environment and workspace receipts establish whether resources can be reused. A single success flag would lose information.
 
 | Interruption | Recovery decision |
 |---|---|
