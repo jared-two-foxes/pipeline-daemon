@@ -27,7 +27,7 @@ impl Stage {
             Self::Unknown => "Inspect the worker, Docker state and retained checkout",
             Self::Startup => "Check the worker executable, model and source credentials",
             Self::Checkout => "Check Git access, checkout lock and retained job configuration",
-            Self::Provisioning => "Check Docker, service startup and toolchain installation",
+            Self::Provisioning => "Check Docker, service startup, migrations and toolchain installation",
             Self::Planning => "Inspect the Scaffold design and planning output",
             Self::Execution => "Inspect the retained task receipt and working tree",
             Self::Verification => {
@@ -87,6 +87,7 @@ impl Trace {
                 value,
                 "checkout prepared"
                     | "tools ready"
+                    | "database ready"
                     | "design prepared"
                     | "validation passed"
                     | "bundle checked"
@@ -110,6 +111,10 @@ impl Trace {
             (Startup, "The implementation model is missing")
         } else if text.contains("set linear_api_key") {
             (Startup, "The Linear source credential is missing")
+        } else if text.contains("postgresql migration timed out") {
+            (Provisioning, "PostgreSQL migration timed out")
+        } else if text.contains("postgresql migration") {
+            (Provisioning, "PostgreSQL migration failed")
         } else if text.contains("did not become ready") && text.contains("postgres") {
             (Provisioning, "Disposable PostgreSQL did not become ready")
         } else if text.contains("could not fetch worker postgres") {
@@ -242,6 +247,16 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_errors_are_provisioning_failures() {
+        let mut trace = Trace::default();
+        trace.observe("pipeline-checkpoint tools ready");
+        trace.observe("Error: PostgreSQL migration timed out after 1s");
+        let attempt = trace.finish(1, State::Blocked, "exit status: 1", 1);
+        assert_eq!(attempt.stage, Stage::Provisioning);
+        assert!(attempt.reason.contains("migration timed out"));
+    }
 
     #[test]
     fn publication_does_not_inherit_a_resolved_test_failure() {

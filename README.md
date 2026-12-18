@@ -192,6 +192,10 @@ services:
     version: 16
     database: ordna_test
     allow_create_database: true
+    migrations:
+      provider: sqlx
+      directory: migrations
+      timeout_seconds: 120
 ```
 
 Without a PostgreSQL declaration, the worker runs without a managed service.
@@ -212,11 +216,25 @@ of memory without additional swap, 128 processes, and 768 MiB of temporary
 database storage. The file can’t set an arbitrary image, Docker options, or
 shell commands.
 
-Provisioning creates the login and empty database but doesn't run project
-migrations. Keep migrations and tests in the project’s verification commands;
-no project checks or publication gates are skipped. Rebuild the host supervisor
-(`cargo build --locked --release -p linear-ticket-worker`) before dispatching a
-job that uses this feature. An existing job keeps its recorded base: adding
+Omit `migrations` for an empty database. When present, all three fields are
+required. The worker runs SQLx CLI 0.8.6 against the disposable database after
+tool provisioning and before planning, once per attempt. Use a checkout-relative
+directory of SQLx migration files, with at least one forward migration. Each
+path component may contain ASCII letters, digits, underscores, dots and hyphens.
+Symlinks, absolute paths and traversal are rejected. Only `sqlx` is supported.
+Choose a timeout from 1 to 600 seconds. Failures stop provisioning. Raw SQLx
+output is suppressed because it can include sensitive data.
+
+Keep project validation commands in place to apply any migrations introduced
+during execution. Rebuild the worker image (`./build-worker.sh`) and host
+supervisor (`cargo build --locked --release -p linear-ticket-worker`) and
+upgrade services that parse submitted configuration before enabling migrations.
+Run `sh worker/migrations-smoke.sh linear-ticket-worker` to check a successful
+migration, invalid SQL and timeout handling with disposable PostgreSQL 16.
+Optionally pass a second argument pointing to a trusted SQLx migration directory
+that creates a `tenants` table.
+
+An existing job keeps its recorded base: adding
 the manifest to the base branch does not change a blocked job's checkout. To
 try the new baseline, submit with fresh state paths rather than replacing the
 existing queue or checkout.

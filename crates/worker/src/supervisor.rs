@@ -202,7 +202,7 @@ pub fn execute(
     prepare(&work, &remote, &mut job)?;
     eprintln!("pipeline-checkpoint checkout prepared");
     pipeline_core::diagnostics::Stage::Provisioning.report();
-    let service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
+    let mut service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
@@ -283,6 +283,7 @@ pub fn execute(
             &format!("REVIEW_MODEL_ROUTES={routes}"),
         ]);
     }
+    let migrations = service_spec.postgres.as_mut().and_then(|pg| pg.migrations.take());
     lock.prepare_service(service_spec.postgres)?;
     lock.configure_worker(&mut command);
     if decisions {
@@ -298,8 +299,11 @@ pub fn execute(
         implementation_model,
     ]);
     // Older worker images reject the extra argument instead of silently skipping provisioning.
-    if !service_spec.tools.is_empty() {
+    if !service_spec.tools.is_empty() || migrations.is_some() {
         command.arg(serde_json::to_string(&service_spec.tools)?);
+    }
+    if let Some(spec) = migrations {
+        command.arg(serde_json::to_string(&spec)?);
     }
     let mut child = command.spawn().context("Starting docker")?;
     let sent = payload.map(|bytes| {

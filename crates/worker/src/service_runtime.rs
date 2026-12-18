@@ -25,6 +25,18 @@ pub(crate) struct PostgresService {
     client_password: String,
 }
 
+// Defense in depth for direct worker invocations. Only the supervisor supplies
+// this variable in managed runs. Disallow alternate hosts and query overrides.
+pub(crate) fn managed_url(url: &str) -> bool {
+    url.strip_prefix(&format!("postgresql://{USER}:"))
+        .and_then(|rest| rest.split_once(&format!("@{HOST}:5432/")))
+        .is_some_and(|(password, database)| {
+            password.len() == 32 && password.bytes().all(|b| b.is_ascii_hexdigit())
+                && !database.is_empty()
+                && database.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
 fn random_hex() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("Could not generate worker service identity or credentials"))?;
@@ -147,7 +159,7 @@ mod tests {
     use super::*;
 
     fn spec(create: bool) -> PostgresSpec {
-        PostgresSpec { database: "ordna_test".into(), allow_create_database: create }
+        PostgresSpec { database: "ordna_test".into(), allow_create_database: create, migrations: None }
     }
 
     #[test]
@@ -161,6 +173,10 @@ mod tests {
         assert!(cmd.get_args().any(|arg| arg == "DATABASE_URL"));
         assert!(!cmd.get_args().any(|arg| arg.to_string_lossy().contains(&service.client_password)));
         let url = cmd.get_envs().find(|(key, _)| *key == "DATABASE_URL").unwrap().1.unwrap();
+        let text = url.to_str().unwrap();
+        assert!(managed_url(text));
+        assert!(!managed_url(&text.replace("@postgres:", "@localhost:")));
+        assert!(!managed_url(&format!("{text}?host=external")));
         assert!(url.to_string_lossy().contains(&service.client_password));
         assert!(!url.to_string_lossy().contains(&service.admin_password));
     }

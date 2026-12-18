@@ -41,7 +41,7 @@ fn docker_dispatch() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("job.lock");
     let mut lock = service_lock(path.clone());
-    lock.prepare_service(Some(PostgresSpec { database: "dispatch_test".into(), allow_create_database: false }))?;
+    lock.prepare_service(Some(PostgresSpec { database: "dispatch_test".into(), allow_create_database: false, migrations: None }))?;
     let lease = fs::read_to_string(path.join("services"))?;
     let service = lock.service.as_ref().context("No service was recorded")?;
     let (network, container) = service.names();

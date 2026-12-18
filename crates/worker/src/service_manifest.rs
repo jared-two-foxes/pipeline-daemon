@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn parses_postgres_with_an_opt_in_to_create_databases() {
-        assert_eq!(parse(VALID).unwrap().postgres.unwrap(), PostgresSpec { database: "ordna_test".into(), allow_create_database: false });
+        assert_eq!(parse(VALID).unwrap().postgres.unwrap(), PostgresSpec { database: "ordna_test".into(), allow_create_database: false, migrations: None });
         assert!(parse(&format!("{VALID}    allow_create_database: true\n")).unwrap().postgres.unwrap().allow_create_database);
     }
 

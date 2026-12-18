@@ -137,6 +137,7 @@ pub fn execute(
     design_model: &str,
     implementation_model: &str,
     tools: crate::tools::Tools,
+    migrations: Option<pipeline_core::config::Migrations>,
     dispatch: pipeline_core::decisions::Dispatch,
 ) -> Result<()> {
     let mut decisions = Decisions(dispatch);
@@ -156,6 +157,10 @@ pub fn execute(
     // Keep temporary installations alive for both skills and final verification.
     let _tools = crate::tools::provision(tools, &checkout).context("Worker tool provisioning failed before Delivery")?;
     eprintln!("pipeline-checkpoint tools ready");
+    if let Some(spec) = migrations {
+        crate::migrations::provision(&checkout, &spec)?;
+        eprintln!("pipeline-checkpoint database ready");
+    }
     pipeline_core::diagnostics::Stage::Planning.report();
     let answer = staged(work, "operator-answer.md")?;
     let review = staged(work, "review-feedback.md")?;
