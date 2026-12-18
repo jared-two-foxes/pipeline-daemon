@@ -457,6 +457,10 @@ impl Queue {
         })
     }
 
+    pub fn check_readable(&self) -> Result<()> {
+        self.access(false, |_| Ok(()))
+    }
+
     /// Returns all jobs in queue order, or only the job with `id`. Includes answer text.
     pub fn jobs(&self, id: Option<u64>) -> Result<Vec<Job>> {
         self.access(false, |state| {

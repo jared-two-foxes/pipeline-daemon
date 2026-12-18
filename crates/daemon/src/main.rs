@@ -309,7 +309,14 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
             last_review = Some(Instant::now());
         }
         if let Some(job) = queue.claim()? {
-            eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
+            let structured = env::var("PIPELINE_LOG_FORMAT").as_deref() == Ok("json");
+            if structured {
+                eprintln!("{}", serde_json::json!({
+                    "event":"attempt_started", "job":job.id, "attempt":job.attempts
+                }));
+            } else {
+                eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
+            }
             let mut trace = Trace::default();
             let (mut state, mut detail) = dispatch(queue, &worker, &job, publish, &mut trace);
             let mut pull_number = None;
@@ -325,7 +332,12 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
                 }
             }
             detail = queue.record_attempt(job.id, state, detail, pull_number, trace)?;
-            if state == State::AwaitingInput {
+            if structured {
+                eprintln!("{}", serde_json::json!({
+                    "event":"attempt_finished", "job":job.id, "attempt":job.attempts,
+                    "state":state, "pull_number":pull_number
+                }));
+            } else if state == State::AwaitingInput {
                 eprintln!("Job {} is awaiting input: {detail}", job.id);
                 eprintln!("Answer with: pipeline-daemon answer {} TEXT", job.id);
             } else {

@@ -394,18 +394,33 @@ fn main() -> Result<()> {
     serve()
 }
 
+fn bind_address(value: &str, private_network: bool) -> Result<SocketAddr> {
+    let address: SocketAddr = value.parse().context("PIPELINE_API_BIND must be a socket address")?;
+    ensure!(address.ip().is_loopback() || private_network,
+        "Non-loopback API binding requires PIPELINE_API_PRIVATE_NETWORK=1 and a private network behind HTTPS");
+    Ok(address)
+}
+
+// Only expose readiness, never queue contents or error messages.
+async fn health(State(server): State<Arc<Server>>) -> StatusCode {
+    match tokio::task::spawn_blocking(move || server.queue.check_readable()).await {
+        Ok(Ok(_)) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 fn serve() -> Result<()> {
-    let address: SocketAddr = env::var("PIPELINE_API_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8787".into())
-        .parse()
-        .context("PIPELINE_API_BIND must be a socket address")?;
-    ensure!(address.ip().is_loopback(), "Bind to a loopback address and use an HTTPS reverse proxy for remote clients");
+    let address = bind_address(
+        &env::var("PIPELINE_API_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into()),
+        env::var("PIPELINE_API_PRIVATE_NETWORK").as_deref() == Ok("1"),
+    )?;
     let server = Arc::new(Server::configure()?);
 
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let listener = TcpListener::bind(address).await.context("Binding submission API")?;
         let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
         let routes = Router::new()
+            .route("/healthz", get(health))
             .route("/v1/jobs", get(list_jobs).post(submit))
             .route("/v1/jobs/{id}", get(show_job))
             .route("/v1/jobs/{id}/decisions", get(job_decisions))
@@ -449,4 +464,13 @@ mod tests {
             assert!(serde_json::from_value::<Submission>(body.clone()).is_err());
         }
     }
+}
+
+#[test]
+fn non_loopback_requires_explicit_private_network() {
+    assert!(bind_address("127.0.0.1:8787", false).is_ok());
+    assert!(bind_address("[::1]:8787", false).is_ok());
+    assert!(bind_address("0.0.0.0:8787", false).is_err());
+    assert!(bind_address("[::]:8787", false).is_err());
+    assert!(bind_address("0.0.0.0:8787", true).is_ok());
 }

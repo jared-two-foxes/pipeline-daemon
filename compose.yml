@@ -1,0 +1,121 @@
+name: pipeline
+
+x-logs: &logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-control: &control
+  image: ${PIPELINE_IMAGE:-ghcr.io/jared-two-foxes/pipeline-daemon}:${PIPELINE_VERSION:?Set PIPELINE_VERSION}
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: *logs
+
+x-queue: &queue
+  type: bind
+  source: ${PIPELINE_ROOT:?Set an absolute PIPELINE_ROOT}/queue
+  target: /queue
+  bind:
+    create_host_path: false
+
+services:
+  # Pull the matching image before dispatch. The daemon starts actual jobs
+  # through the host engine with isolated mounts and credentials.
+  worker-image:
+    image: &worker ${WORKER_IMAGE:-ghcr.io/jared-two-foxes/linear-ticket-worker}:${PIPELINE_VERSION}
+    entrypoint: ["/bin/true"]
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+
+  daemon:
+    <<: *control
+    command: ["pipeline-daemon", "run"]
+    depends_on:
+      worker-image:
+        condition: service_completed_successfully
+    stop_grace_period: ${PIPELINE_DRAIN:-75m}
+    env_file: ${DAEMON_ENV_FILE:-./deploy/daemon.env}
+    environment:
+      PIPELINE_DAEMON_STATE: /queue
+      PIPELINE_LOG_FORMAT: json
+      TICKET_WORKER_STATE: ${PIPELINE_ROOT}/jobs
+      TICKET_WORKER_IMAGE: *worker
+    group_add: ["${DOCKER_GID:?Set DOCKER_GID to the socket group}"]
+    volumes:
+      - *queue
+      - type: bind
+        source: ${PIPELINE_ROOT}/jobs
+        target: ${PIPELINE_ROOT}/jobs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          docker image inspect "$$TICKET_WORKER_IMAGE" >/dev/null || exit 1
+          flock -n -E 42 /queue/daemon.lock true
+          test $$? -eq 42
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  api:
+    <<: *control
+    command: ["pipeline-api"]
+    networks: [backend]
+    environment:
+      PIPELINE_DAEMON_STATE: /queue
+      PIPELINE_API_BIND: 0.0.0.0:8787
+      PIPELINE_API_PRIVATE_NETWORK: "1"
+      PIPELINE_API_TOKEN: ${PIPELINE_API_TOKEN:?Set PIPELINE_API_TOKEN}
+      PIPELINE_API_TARGETS: ${PIPELINE_API_TARGETS:?Set PIPELINE_API_TARGETS}
+    volumes: [*queue]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8787/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [backend, edge]
+    environment:
+      PIPELINE_SITE: ${PIPELINE_SITE:?Set PIPELINE_SITE}
+      NO_PROXY: "api,localhost,127.0.0.1"
+      no_proxy: "api,localhost,127.0.0.1"
+    ports:
+      - "${PIPELINE_LISTEN:-127.0.0.1}:${HTTP_PORT:-80}:80"
+      - "${PIPELINE_LISTEN:-127.0.0.1}:${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *logs
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  caddy_data:
+  caddy_config:

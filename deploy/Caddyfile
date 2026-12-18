@@ -1,0 +1,19 @@
+{
+	admin off
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+{$PIPELINE_SITE} {
+	handle /v1/* {
+		reverse_proxy api:8787
+	}
+	handle {
+		respond 404
+	}
+}
