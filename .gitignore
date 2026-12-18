@@ -29,3 +29,5 @@ rustc-ice-*.txt
 .env
 .env.*
 !.env.example
+
+/deploy/daemon.env

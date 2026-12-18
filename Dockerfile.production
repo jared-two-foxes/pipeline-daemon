@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+FROM rust:1-slim-bookworm AS build
+WORKDIR /src
+RUN --mount=type=bind,target=/src \
+    --mount=type=secret,id=cargo_ca \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/target \
+    if [ -f /run/secrets/cargo_ca ]; then export CARGO_HTTP_CAINFO=/run/secrets/cargo_ca; fi; \
+    cargo build --release --locked --workspace --target-dir /target \
+ && mkdir /out \
+ && cp /target/release/pipeline-api /target/release/pipeline-daemon /out/ \
+ && cp /target/release/linear-ticket-worker /out/
+
+FROM docker:29-cli AS docker
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git gh util-linux \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 10001 -m pipeline \
+ && git config --system credential.https://github.com.helper '!gh auth git-credential'
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=build /out/ /usr/local/bin/
+USER 10001:10001
+WORKDIR /home/pipeline
+ENV GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+CMD ["pipeline-daemon", "run"]
