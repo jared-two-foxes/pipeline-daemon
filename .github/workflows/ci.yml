@@ -30,8 +30,10 @@ jobs:
         run: |
           host=$(cargo tree --locked -p execution-host --edges normal,build --prefix none)
           adapter=$(cargo tree --locked -p delivery-adapter --edges normal,build --prefix none)
-          if grep -Eq '^(delivery-adapter|linear-ticket-worker|pipeline-core) ' <<< "$host" ||
-             grep -Eq '^(execution-host|linear-ticket-worker) ' <<< "$adapter"; then
+          protocol=$(cargo tree --locked -p execution-protocol --edges normal,build --prefix none)
+          if grep -Eq '^(delivery-adapter|execution-host|linear-ticket-worker|pipeline-core|pipeline-daemon) ' <<< "$protocol" ||
+             grep -Eq '^(delivery-adapter|linear-ticket-worker|pipeline-core|execution-protocol) ' <<< "$host" ||
+             grep -Eq '^(execution-host|linear-ticket-worker|execution-protocol) ' <<< "$adapter"; then
             echo "Forbidden dependency across the workload boundary"
             exit 1
           fi

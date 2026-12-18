@@ -1,8 +1,7 @@
 //! The model's request for a human decision, and how it crosses process boundaries.
 //!
-//! Worker → supervisor: the worker exits with `NEEDS_INPUT_EXIT` after `NeedsInput`.
-//! Supervisor → daemon: the supervisor's `main` prints the question on stderr as a
-//! `NEEDS_INPUT_MARKER` line with a JSON string, so newlines survive the single line.
+//! Execution reports carry questions. Exit 75 and the stderr marker remain
+//! available for standalone CLI consumers. The daemon checks the private report.
 //! Daemon → supervisor → worker: pending decisions are delivered on stdin.
 
 use anyhow::{Context, Result};
@@ -10,7 +9,7 @@ use std::{fs, io::Read, path::{Path, PathBuf}};
 
 /// Exit status for "the model needs a human decision". Distinct from ordinary failures.
 pub const NEEDS_INPUT_EXIT: i32 = 75;
-/// Stderr line prefix carrying the JSON-encoded question to the daemon.
+/// Stderr line prefix carrying the JSON-encoded question for CLI users.
 pub const NEEDS_INPUT_MARKER: &str = "needs-input: ";
 /// Legacy standalone supervisor input. The daemon clears it on every dispatch.
 pub const ANSWER_ENV: &str = "TICKET_WORKER_ANSWER";

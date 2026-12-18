@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use pipeline_core::input::{NeedsInput, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER};
 use serde::{Deserialize, Serialize};
 use delivery_adapter::Checked;
+use execution_protocol::{ExecutionResult, RESULT_ENV, WORKER_FILE};
 use pipeline_core::process::{capture, git, sha};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +32,24 @@ struct Job {
 }
 
 fn main() {
-    if let Err(error) = run_cli() {
+    let container = matches!(std::env::args().nth(1).as_deref(), Some("worker" | "worker-decisions"));
+    let mut report = ExecutionResult::default();
+    if !container {
+        report.cleanup = execution_protocol::Cleanup::Complete;
+    }
+    let result = run_cli(&mut report);
+    let destination = if container {
+        Some(std::path::Path::new("/job").join(WORKER_FILE))
+    } else {
+        std::env::var_os(RESULT_ENV).map(std::path::PathBuf::from)
+    };
+    if let Some(path) = destination {
+        if let Err(error) = report.write(&path) {
+            eprintln!("Could not record execution result: {error}");
+            std::process::exit(1);
+        }
+    }
+    if let Err(error) = result {
         if let Some(NeedsInput(question)) = error.downcast_ref() {
             // One line keeps the marker parseable; JSON escapes any newlines in the question.
             eprintln!(
@@ -45,7 +63,7 @@ fn main() {
     }
 }
 
-fn run_cli() -> Result<()> {
+fn run_cli(report: &mut ExecutionResult<Checked>) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [mode, design, implementation, rest @ ..] if mode == "worker-decisions" || mode == "worker" => {
@@ -69,7 +87,7 @@ fn run_cli() -> Result<()> {
             } else {
                 Default::default()
             };
-            composition::execute(std::path::Path::new("/job"), design, implementation, tools, migrations, decisions)
+            composition::execute(std::path::Path::new("/job"), design, implementation, tools, migrations, decisions, report)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;
@@ -110,6 +128,7 @@ fn run_cli() -> Result<()> {
                 &implementation,
                 review.as_deref(),
                 publish,
+                report,
             )
         }
         _ => bail!(

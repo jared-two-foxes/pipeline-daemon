@@ -1,7 +1,8 @@
 //! Compose the container workload and translate the existing worker process contract.
 use crate::{capture, git, Job};
 use anyhow::{ensure, Context, Result};
-use delivery_adapter::DeliveryPipeline;
+use delivery_adapter::{Checked, DeliveryPipeline};
+use execution_protocol::{ExecutionOutcome, ExecutionResult, Incident};
 use pipeline_core::input::NeedsInput;
 use std::{fs, path::Path};
 use workload_protocol::{Outcome, Workspace};
@@ -13,6 +14,7 @@ pub(crate) fn execute(
     tools: crate::tools::Tools,
     migrations: Option<pipeline_core::config::Migrations>,
     dispatch: pipeline_core::decisions::Dispatch,
+    report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
@@ -35,7 +37,7 @@ pub(crate) fn execute(
         work,
         checkout: &checkout,
     };
-    let checked = match execution_host::execute(adapter, workspace, |workspace| {
+    let outcome = execution_host::execute(adapter, workspace, |workspace| {
         let checkout = workspace.checkout;
         let installations = crate::tools::provision(tools, checkout)
             .context("Worker tool provisioning failed before workload")?;
@@ -44,18 +46,20 @@ pub(crate) fn execute(
             crate::migrations::provision(checkout, &spec)?;
             eprintln!("pipeline-checkpoint database ready");
         }
+        report.incident = Some(Incident::Invocation);
+        report.outcome = ExecutionOutcome::Unknown;
         Ok(installations)
-    })? {
-        Outcome::Completed(checked) => checked,
-        Outcome::NeedsInput(question) => return Err(NeedsInput(question).into()),
-        Outcome::Blocked { reason } => anyhow::bail!("Delivery blocked: {reason}"),
-        Outcome::Failed { reason } => anyhow::bail!("Delivery failed: {reason}"),
-        Outcome::Cancelled => anyhow::bail!("Delivery cancelled"),
+    })?;
+    let status = match &outcome {
+        Outcome::Completed(_) => Ok(()),
+        Outcome::NeedsInput(question) => Err(NeedsInput(question.clone()).into()),
+        Outcome::Blocked { reason } => Err(anyhow::anyhow!("Delivery blocked: {reason}")),
+        Outcome::Failed { reason } => Err(anyhow::anyhow!("Delivery failed: {reason}")),
+        Outcome::Cancelled => Err(anyhow::anyhow!("Delivery cancelled")),
     };
-    let pending = work.join("result.json.tmp");
-    fs::write(&pending, serde_json::to_vec_pretty(&checked)?)?;
-    fs::rename(pending, work.join("result.json"))?;
-    Ok(())
+    report.outcome = ExecutionOutcome::Reported(outcome);
+    report.incident = None;
+    status
 }
 
 #[cfg(all(test, unix))]
@@ -135,7 +139,7 @@ esac"#,
             .to_string(),
         )?;
         fs::write("state.json", "null")?;
-        let invoke = || {
+        let invoke = |report: &mut ExecutionResult<Checked>| {
             execute(
                 &work,
                 "design",
@@ -143,10 +147,16 @@ esac"#,
                 Default::default(),
                 None,
                 Default::default(),
+                report,
             )
         };
-        let question = invoke().unwrap_err().downcast::<NeedsInput>()?;
+        let mut report = ExecutionResult::default();
+        let question = invoke(&mut report).unwrap_err().downcast::<NeedsInput>()?;
         assert_eq!(question.0, "Which fixtures?");
+        assert!(matches!(
+            report.outcome,
+            ExecutionOutcome::Reported(Outcome::NeedsInput(_))
+        ));
         assert!(!work.join("result.json").exists());
 
         // Simulate a subsequent invocation with a retained, checked feature.
@@ -165,11 +175,12 @@ esac"#,
             "head":head, "status":"checked", "evidence":"fixture", "checks":[]
         });
         fs::write("verified.json", verified.to_string())?;
-        invoke()?;
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&fs::read("result.json")?)?,
-            verified
-        );
+        let mut report = ExecutionResult::default();
+        invoke(&mut report)?;
+        let ExecutionOutcome::Reported(Outcome::Completed(checked)) = report.outcome else {
+            panic!("expected checked result");
+        };
+        assert_eq!(serde_json::to_value(checked)?, verified);
         assert_eq!(
             capture(git(&repo).args(["bundle", "list-heads", "../checked.bundle"]))?,
             format!("{head} refs/heads/feature")
