@@ -1,4 +1,6 @@
 //! One structured result per invocation. Processes use private, fresh paths.
+mod request;
+pub use request::{DispatchId, ExecutionPolicy, ExecutionRequest, WorkspaceSpec};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read},
@@ -64,6 +66,8 @@ pub enum Version {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionResult<T> {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub dispatch_id: Option<DispatchId>,
     pub version: Version,
     pub outcome: ExecutionOutcome<T>,
     pub incident: Option<Incident>,
@@ -74,6 +78,7 @@ impl<T> Default for ExecutionResult<T> {
     fn default() -> Self {
         Self {
             version: Version::V1,
+            dispatch_id: None,
             outcome: ExecutionOutcome::NotStarted,
             incident: Some(Incident::Preparation),
             cleanup: Cleanup::Pending,

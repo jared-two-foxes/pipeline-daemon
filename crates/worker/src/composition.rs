@@ -9,23 +9,52 @@ use workload_protocol::{Outcome, Workspace};
 
 pub(crate) fn execute(
     work: &Path,
-    design_model: &str,
-    implementation_model: &str,
-    tools: crate::tools::Tools,
-    migrations: Option<pipeline_core::config::Migrations>,
-    dispatch: pipeline_core::decisions::Dispatch,
+    request: crate::request::Prepared,
     report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
+    let pipeline_core::delivery::Workload::DeliveryPipeline(delivery) = request.workload;
+    delivery.input.validate(&request.workspace.repository)?;
+    let crate::request::Environment { tools, migrations } = request.environment;
+    if !tools.is_empty() {
+        tools.validate()?;
+    }
+    if let Some(spec) = &migrations {
+        spec.validate()?;
+    }
+    for model in [
+        Some(&delivery.design_model),
+        Some(&delivery.implementation_model),
+        delivery.review_model.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            !model.trim().is_empty() && model.len() <= 512,
+            "Invalid model"
+        );
+    }
     let checkout = work.join("repo");
     let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
     ensure!(
         capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
         "Checkout is on a different branch"
     );
+    ensure!(
+        job.repository == request.workspace.repository
+            && job.base == request.workspace.base
+            && job.ticket == delivery.input.ticket
+            && job.baseline == delivery.baseline
+            && job.branch == delivery.branch
+            && job.requirements == delivery.requirements,
+        "Execution request differs from retained workspace"
+    );
     let adapter = DeliveryPipeline {
-        design_model,
-        implementation_model,
-        dispatch,
+        design_model: &delivery.design_model,
+        implementation_model: &delivery.implementation_model,
+        input: delivery.input,
+        requirements: delivery.requirements,
+        review_model: delivery.review_model,
         job: delivery_adapter::DeliveryJob {
             repository: job.repository,
             ticket: job.ticket,
@@ -140,15 +169,17 @@ esac"#,
         )?;
         fs::write("state.json", "null")?;
         let invoke = |report: &mut ExecutionResult<Checked>| {
-            execute(
-                &work,
-                "design",
-                "implementation",
-                Default::default(),
-                None,
-                Default::default(),
-                report,
-            )
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version":"1","dispatch_id":"a".repeat(32),
+                "workspace":{"repository":"owner/repo","base":"main"},
+                "policy":{"timeout_seconds":3600},"environment":{"tools":{}},
+                "workload":{"delivery_pipeline":{
+                    "input":{"ticket":"SA-1","source":"linear","decisions":{"pending":[],"nonce":""}},
+                    "branch":"feature","baseline":baseline,
+                    "design_model":"design","implementation_model":"implementation"
+                }}
+            }))?;
+            execute(&work, crate::request::Prepared::read(&bytes[..])?, report)
         };
         let mut report = ExecutionResult::default();
         let question = invoke(&mut report).unwrap_err().downcast::<NeedsInput>()?;

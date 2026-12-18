@@ -347,7 +347,7 @@ Give the service account exclusive write access to both state directories
 and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
 repository and ticket. The Rust supervisor owns checkout reuse, container
-timeouts, cleanup, and result verification. A queue job requires a confirmed completion report, matching successful exit and acknowledged decisions. Upgrade the daemon, supervisor and worker image together. Older workers that omit the structured result will block the job. Daemon dispatch publishes a draft PR for each
+timeouts, cleanup, and result verification. A queue job requires a confirmed completion report, matching successful exit and acknowledged decisions. Upgrade the daemon, supervisor and worker image together. Custom workers must support the `dispatch` command, read the versioned request on stdin and return its dispatch ID in the result. Older workers will block the job. Daemon dispatch publishes a draft PR for each
 successful ticket run, using `--publish`. Set `PIPELINE_PUBLISH=0` to turn this off.
 Publishing needs host Git push access and `gh` write access to the repository.
 
@@ -379,7 +379,7 @@ the ID form in clients. Answering moves the decision from `requested` to
 `pending` and requeues the job. A failed startup or an unacknowledged run
 leaves it pending. More questions can coexist with earlier pending answers.
 
-The daemon sends only pending decisions through worker stdin. The worker
+The daemon sends the [execution request](docs/architecture/execution-request.md) through stdin. It includes only pending decisions. The worker
 checks the current Scaffold design and recorded task contexts before prompting
 and after each skill. Delivery records the decision reference alongside a
 summary of its effect. Continuations use structured `contextUpdates`.

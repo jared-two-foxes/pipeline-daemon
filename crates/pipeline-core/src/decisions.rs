@@ -33,6 +33,7 @@ pub struct Decision {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct Pending {
     pub id: u64,
     pub reference: String,
