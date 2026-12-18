@@ -26,6 +26,15 @@ jobs:
           node-version: 24
       - name: Test worker extension
         run: node --test worker/delivery-ready.test.mjs
+      - name: Check workload dependency direction
+        run: |
+          host=$(cargo tree --locked -p execution-host --edges normal,build --prefix none)
+          adapter=$(cargo tree --locked -p delivery-adapter --edges normal,build --prefix none)
+          if grep -Eq '^(delivery-adapter|linear-ticket-worker|pipeline-core) ' <<< "$host" ||
+             grep -Eq '^(execution-host|linear-ticket-worker) ' <<< "$adapter"; then
+            echo "Forbidden dependency across the workload boundary"
+            exit 1
+          fi
       - name: Build
         run: cargo build --locked --all-targets
       - name: Test

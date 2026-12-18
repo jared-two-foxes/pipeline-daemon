@@ -1,0 +1,110 @@
+# Execution Service
+
+Exploratory design · [Daemon baseline](daemon-loop.md) · [Observed flows](current/02-flows.md)
+
+**One execution is one attempt to run a workload in a controlled environment.** Its responsibility ends when the outcome is recoverable and its resource obligations are settled. A delivery can span many executions. A single execution may implement many tasks.
+
+Start with a logical module inside the existing host. A network service, separate queue and new database are unnecessary to test this boundary.
+
+## Workload interface
+
+Cargo dependencies for the implemented path point from the binary to both libraries. CI checks the transitive build and runtime dependencies for forbidden edges.
+
+```mermaid
+flowchart TD
+    B[linear-ticket-worker] --> H[execution-host]
+    B --> A[delivery-adapter]
+    B --> P[workload-protocol]
+    H --> P
+    A --> P
+    A --> C[pipeline-core]
+    B --> C
+```
+
+The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.rs) defines the borrowed workspace, typed outcomes and invocation trait. Both host and adapter import it directly. The [worker host](../../crates/execution-host/src/lib.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
+
+| Contract | Meaning |
+|---|---|
+| Completed(output) | The caller receives the workload's typed result. Its meaning belongs to that workload. |
+| NeedsInput(question) | Return control to the caller so it can route the question. Resume with a fresh invocation against retained state. |
+| Blocked { reason } | An external condition prevents progress. |
+| Failed { reason } | The workload explicitly reports failure. |
+| Cancelled | The workload confirms cancellation. |
+| Invocation error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
+
+The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and translates the outcome to the existing result JSON or pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
+
+The current adapter produces completion, a question or an invocation error. The legacy process interface maps blocked, failed and cancelled reports to ordinary errors until a richer transport exists. Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
+
+## What moves behind the interface?
+
+| Current location | Proposed split |
+|---|---|
+| [Supervisor](../../crates/worker/src/supervisor.rs) | Move checkout preparation and branch synchronization to Workspace Manager. Keep bundle identity checks at artifact handoff. Move draft creation to Publisher. |
+| [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Environment Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
+| [Delivery adapter](../../crates/delivery-adapter/src/lib.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
+
+## Internal boundaries
+
+See [Execution data flows](execution-data.md) for the proposed contracts, retention rules and worked example.
+
+```mermaid
+flowchart TD
+    D[Daemon] <-->|Dispatch and status| C[Execution coordinator]
+    C <-->|Lease and baseline| W[Workspace Manager]
+    C <-->|Requirements and bindings| E[Environment Manager]
+    C <-->|Allocation and release| R[Runtime Manager]
+    C <-->|Invoke in allocated runtime| P[Delivery adapter]
+    P <-->|Problem and outcome| L[Delivery Pipeline]
+    C <-->|Store and recover result| A[(Artifact Store)]
+```
+
+| Owner | Authoritative facts | Lifetime |
+|---|---|---|
+| Execution coordinator | Dispatch to execution mapping, accepted request, resource handles, observed outcome and outstanding cleanup | One execution plus its recovery history |
+| Workspace Manager | Workspace identity, selected baseline, exclusive writer and restoration point | Across executions of the same delivery |
+| Environment Manager | Resolved requirements, tools, service readiness and release | Service lifetime under the requested policy |
+| Runtime Manager | Compute allocation, isolation, process liveness and confirmed removal | One execution by default |
+| Delivery Pipeline | Delivery identity, resumable implementation state, decisions and validity of the result | Across executions and revisions |
+| Artifact Store | Stored bytes, digest, availability and retention | Independent of workspace and runtime |
+
+The coordinator sequences these owners. It never selects a task, schedules a replacement job, contacts an operator or publishes a branch.
+
+## Contract with the daemon
+
+| Operation | Meaning |
+|---|---|
+| Start | Accept a dispatch ID, stable creation key, problem snapshot, repository, submitted configuration and policy. Persist the request before allocating resources. Return an execution ID. |
+| Resume | Accept a fresh dispatch ID and opaque continuation reference, plus any correlated answer or feedback. Use the same run path as start. |
+| Status | Look up by execution ID or dispatch ID after a lost acknowledgement. Return the last confirmed facts, pending obligations and optional progress. |
+| Cancel | Record the stop request, prevent further launch, stop active writers and reconcile their effects. Repeated requests are safe. |
+
+Replaying an identical dispatch returns its original execution. Reject conflicting input under that ID. Associate the initial workspace with the creation key until Delivery assigns its ID. Never infer continuity solely from a ticket name.
+
+## Execution sequence
+
+1. **Accept.** Record the dispatch and check for existing work. Persist resource acquisition intent before each external call so a restart can locate resources by execution ID.
+2. **Acquire.** Claim exclusive access to the workspace. On resume, confirm the baseline and recover local edits and delivery state. Refuse competing writers.
+3. **Prepare.** Allocate compute and services using the captured configuration. Record observed readiness. A failed setup returns the failing operation and diagnostic reference before Delivery starts.
+4. **Invoke.** Pass workspace, environment, problem and optional continuation to Delivery once. Record its response durably. A missing response requires lookup even if the process exited successfully.
+5. **Preserve.** Stop writes before capturing state. For a question or interruption, retain the working tree and Delivery's continuation. For a verified result, check that the exported artifact matches the declared baseline and head, then persist its digest, revision and evidence reference. Expose readiness only after storage acknowledges the artifact.
+6. **Release.** Tear down temporary resources and release the workspace lease once previous writers are excluded and state is safe. Record each release independently. Retry outstanding cleanup without repeating implementation.
+
+## Recovery is part of the contract
+
+Keep three facts separate in status. Delivery reports what it achieved. Execution reports whether the result or continuation is durable. Runtime, environment and workspace receipts establish whether resources can be reused. A single success flag would lose information.
+
+| Interruption | Recovery decision |
+|---|---|
+| Supervisor restarts after launch | Find the existing allocation by execution ID. Reattach or recover the outcome. If liveness is unknown, retain exclusivity. |
+| SA-733 requests fixture choices | Persist the question and continuation. Release compute. A new execution resumes the same workspace with the answer. |
+| Worker exits with partial edits and no outcome | Preserve edits and ask Delivery to reconcile. Expose uncertainty until safe resumption is confirmed. |
+| Artifact write fails after validation | Retain the verified source and retry export for that exact head. Withhold the publishable reference. |
+| Cleanup fails after export | Return the durable result with release pending. Keep affected capacity reserved and reconcile cleanup separately. |
+| Cancellation races with completion | Retain any confirmed result and report cancellation timing. The daemon decides whether any further action is authorized. |
+
+## First design test
+
+Use a fake Delivery implementation that edits a file, asks a question and exits. Destroy the runtime, restart the coordinator and resume with an answer. Verify the edit survives, a replayed dispatch starts no second writer, and the exported result remains readable after workspace removal. Repeat with a lost storage acknowledgement and a failed teardown.
+
+The first open decision is **what must survive runtime destruction**. Start with a retained local checkout and durable Delivery state. Inventory untracked edits, evidence and service data before promising recovery on another host. A fresh database is safe only when its required state can be reconstructed. Keep credentials out of retained artifacts.

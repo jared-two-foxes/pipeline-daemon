@@ -1,5 +1,13 @@
 # Pipeline worker
 
+[Delivery architecture · Phase 1](docs/architecture/current/README.md) maps the current components, data flows, state, contracts and dependencies.
+
+[Component and data ownership](docs/architecture/ownership.md) records the proposed boundaries for a delivery.
+
+[Daemon execution loop](docs/architecture/daemon-loop.md) records the four external boundaries and scheduling policy.
+
+[Execution Service](docs/architecture/execution-service.md) explores how to run and recover one dispatch. [Execution data flows](docs/architecture/execution-data.md) traces inputs, retained state and outputs across a pause and resume.
+
 See [Production deployment](deploy/README.md) for the Compose stack, HTTPS, WSL setup and recovery.
 
 A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from a pluggable source: Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. A small Node adapter calls delivery-pipeline's existing evidence verifier.

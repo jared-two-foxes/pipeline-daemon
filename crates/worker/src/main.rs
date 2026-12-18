@@ -1,19 +1,19 @@
 //! Ticket worker. `run` is the host supervisor for one ticket. `worker` runs inside the
 //! container image and drives `pi` through the delivery-pipeline skills.
 
-mod decisions;
+mod composition;
 mod migrations;
 mod rust_tools;
 mod service_manifest;
 mod service_runtime;
 mod supervisor;
 mod tools;
-mod worker;
 
 use anyhow::{bail, Context, Result};
 use pipeline_core::input::{NeedsInput, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Command};
+use delivery_adapter::Checked;
+use pipeline_core::process::{capture, git, sha};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Job {
@@ -28,44 +28,6 @@ struct Job {
     requirements: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config: Option<pipeline_core::config::Config>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Checked {
-    ticket: String,
-    branch: String,
-    baseline: String,
-    head: String,
-    status: String,
-    evidence: String,
-    checks: serde_json::Value,
-}
-
-fn git(directory: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(directory);
-    command
-}
-
-fn capture(command: &mut Command) -> Result<String> {
-    let output = command
-        .output()
-        .with_context(|| format!("Starting {:?}", command.get_program()))?;
-    if !output.status.success() {
-        bail!(
-            "{:?}: {}",
-            command.get_program(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn sha(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn main() {
@@ -107,7 +69,7 @@ fn run_cli() -> Result<()> {
             } else {
                 Default::default()
             };
-            worker::execute(design, implementation, tools, migrations, decisions)
+            composition::execute(std::path::Path::new("/job"), design, implementation, tools, migrations, decisions)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;

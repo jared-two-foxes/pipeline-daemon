@@ -1,9 +1,14 @@
 use crate::decisions::Decisions;
-use crate::{capture, git, Checked, Job};
-use pipeline_core::{input::{read_input_request, NeedsInput}, process::run};
+mod decisions;
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use pipeline_core::process::{capture, git, sha};
+use pipeline_core::{
+    input::{read_input_request, NeedsInput},
+    process::run,
+};
+use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, process::Command};
+use workload_protocol::{Outcome, Workload, Workspace};
 
 #[derive(Deserialize)]
 struct Feature {
@@ -69,7 +74,7 @@ fn notes(answer: Option<&str>, review: Option<&str>, requirements: Option<&str>)
 
 fn run_skill_or_ask(
     checkout: &Path,
-    job: &Job,
+    job: &DeliveryJob,
     model: &str,
     skill: &str,
     objective: &str,
@@ -97,7 +102,11 @@ fn run_pi(command: &mut Command, model: &str, prompt: &str) -> Result<()> {
         .stdin(Stdio::piped())
         .spawn()
         .context("Starting Pi")?;
-    let sent = child.stdin.take().expect("piped Pi input").write_all(prompt.as_bytes());
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped Pi input")
+        .write_all(prompt.as_bytes());
     // Reap Pi even if it closed the pipe before reading the entire prompt.
     let status = child.wait().context("Waiting for Pi")?;
     ensure!(status.success(), "Pi exited with {status}");
@@ -106,12 +115,19 @@ fn run_pi(command: &mut Command, model: &str, prompt: &str) -> Result<()> {
 
 // Best effort only. Reading progress must never replace the original failure
 // or grant permission to publish a commit.
-fn report_checkpoint(checkout: &Path, job: &Job) {
-    if let Ok(commit) = capture(Command::new("node")
-        .args(["/opt/delivery/verification.mjs", "last-checkpoint", &job.ticket, &job.branch, &job.baseline])
-        .current_dir(checkout))
-    {
-        if crate::sha(&commit) {
+fn report_checkpoint(checkout: &Path, job: &DeliveryJob) {
+    if let Ok(commit) = capture(
+        Command::new("node")
+            .args([
+                "/opt/delivery/verification.mjs",
+                "last-checkpoint",
+                &job.ticket,
+                &job.branch,
+                &job.baseline,
+            ])
+            .current_dir(checkout),
+    ) {
+        if sha(&commit) {
             eprintln!("pipeline-task-commit {commit}");
         }
     }
@@ -126,130 +142,165 @@ fn finish_skill(checkout: &Path, outcome: Result<()>) -> Result<()> {
     outcome
 }
 
-pub fn execute(
-    design_model: &str,
-    implementation_model: &str,
-    tools: crate::tools::Tools,
-    migrations: Option<pipeline_core::config::Migrations>,
-    dispatch: pipeline_core::decisions::Dispatch,
-) -> Result<()> {
-    let mut decisions = Decisions(dispatch);
-    let work = Path::new("/job");
-    let checkout = work.join("repo");
-    let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
-    let agent = tempfile::tempdir()?;
-    run(Command::new("cp")
-        .args(["-R", "/opt/pi-agent/."])
-        .arg(agent.path()))?;
-    std::env::set_var("PI_CODING_AGENT_DIR", agent.path());
+#[derive(Deserialize, Serialize)]
+pub struct Checked {
+    pub ticket: String,
+    pub branch: String,
+    pub baseline: String,
+    pub head: String,
+    pub status: String,
+    pub evidence: String,
+    pub checks: serde_json::Value,
+}
 
-    ensure!(
-        capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
-        "Checkout is on a different branch"
-    );
-    // Keep temporary installations alive for both skills and final verification.
-    let _tools = crate::tools::provision(tools, &checkout).context("Worker tool provisioning failed before Delivery")?;
-    eprintln!("pipeline-checkpoint tools ready");
-    if let Some(spec) = migrations {
-        crate::migrations::provision(&checkout, &spec)?;
-        eprintln!("pipeline-checkpoint database ready");
+/// Delivery-specific inputs projected from the supervisor's job snapshot.
+pub struct DeliveryJob {
+    pub repository: String,
+    pub ticket: String,
+    pub branch: String,
+    pub baseline: String,
+}
+
+pub struct DeliveryPipeline<'a> {
+    pub design_model: &'a str,
+    pub implementation_model: &'a str,
+    pub dispatch: pipeline_core::decisions::Dispatch,
+    pub job: DeliveryJob,
+}
+
+impl Workload for DeliveryPipeline<'_> {
+    type Output = Checked;
+    type Error = anyhow::Error;
+
+    fn run(self, workspace: Workspace<'_>) -> Result<Outcome<Checked>> {
+        match self.deliver(workspace) {
+            Ok(checked) => Ok(Outcome::Completed(checked)),
+            Err(error) => match error.downcast::<NeedsInput>() {
+                Ok(NeedsInput(question)) => Ok(Outcome::NeedsInput(question)),
+                Err(error) => Err(error),
+            },
+        }
     }
-    pipeline_core::diagnostics::Stage::Planning.report();
-    let answer = staged(work, "operator-answer.md")?;
-    let review = staged(work, "review-feedback.md")?;
-    let requirements = staged(work, "requirements.md")?;
-    let notes = notes(answer.as_deref(), review.as_deref(), requirements.as_deref());
-    let design_objective = if requirements.is_some() {
-        "Prepare or resume the design from the requirements supplied below."
-    } else {
-        "Prepare or resume the design using the read-only Linear integration."
-    };
-    decisions.reconcile(&checkout, &job)?;
-    let mut feature = read_feature(&checkout, &job.ticket)?;
-    if let Some(existing) = &feature {
-        ensure!(
-            existing.branch == job.branch && existing.base == job.baseline,
-            "Existing feature has a different branch or baseline"
-        );
-    } else {
-        ensure!(
-            capture(git(&checkout).args(["rev-parse", "HEAD"]))? == job.baseline,
-            "Existing commits have no compatible Scaffold feature"
-        );
-    }
-    if feature
-        .as_ref()
-        .is_none_or(|state| state.workflow.phase == "design")
-    {
-        let planning = run_skill_or_ask(
-            &checkout,
-            &job,
+}
+
+impl DeliveryPipeline<'_> {
+    fn deliver(self, workspace: Workspace<'_>) -> Result<Checked> {
+        let Self {
             design_model,
-            "init-feature",
-            design_objective,
-            &decisions.prompt(&notes)?,
-        );
-        let acknowledged = decisions.reconcile(&checkout, &job);
-        planning?;
-        acknowledged?;
-        feature = read_feature(&checkout, &job.ticket)?;
-    }
-    let feature = feature.filter(|state| {
-        state.branch == job.branch
-            && state.base == job.baseline
-            && state.workflow.phase == "implement"
-    });
-    let Some(feature) = feature else {
-        anyhow::bail!("No prepared Scaffold feature. Inspect the worker output.");
-    };
-    eprintln!("pipeline-checkpoint design prepared");
-    // A revision always runs the skill: validation from before the new commits no longer applies.
-    if !decisions.0.pending.is_empty() || review.is_some()
-        || !feature
-            .validation
-            .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
-    {
-        pipeline_core::diagnostics::Stage::Execution.report();
-        let delivery = run_skill_or_ask(
-            &checkout,
-            &job,
             implementation_model,
-            "feature-delivery",
-            "Implement the prepared Scaffold feature and run final feature checks.",
-            &decisions.prompt(&notes)?,
+            dispatch,
+            job,
+        } = self;
+        let Workspace { checkout, work } = workspace;
+        let mut decisions = Decisions(dispatch);
+        let agent = tempfile::tempdir()?;
+        run(Command::new("cp")
+            .args(["-R", "/opt/pi-agent/."])
+            .arg(agent.path()))?;
+        std::env::set_var("PI_CODING_AGENT_DIR", agent.path());
+
+        pipeline_core::diagnostics::Stage::Planning.report();
+        let answer = staged(work, "operator-answer.md")?;
+        let review = staged(work, "review-feedback.md")?;
+        let requirements = staged(work, "requirements.md")?;
+        let notes = notes(
+            answer.as_deref(),
+            review.as_deref(),
+            requirements.as_deref(),
         );
-        report_checkpoint(&checkout, &job);
-        let acknowledged = decisions.reconcile(&checkout, &job);
-        delivery?;
-        acknowledged?;
-        ensure!(decisions.0.pending.is_empty(), "Operator decision missing from retained context");
-    } else {
-        report_checkpoint(&checkout, &job);
+        let design_objective = if requirements.is_some() {
+            "Prepare or resume the design from the requirements supplied below."
+        } else {
+            "Prepare or resume the design using the read-only Linear integration."
+        };
+        decisions.reconcile(checkout, &job)?;
+        let mut feature = read_feature(checkout, &job.ticket)?;
+        if let Some(existing) = &feature {
+            ensure!(
+                existing.branch == job.branch && existing.base == job.baseline,
+                "Existing feature has a different branch or baseline"
+            );
+        } else {
+            ensure!(
+                capture(git(checkout).args(["rev-parse", "HEAD"]))? == job.baseline,
+                "Existing commits have no compatible Scaffold feature"
+            );
+        }
+        if feature
+            .as_ref()
+            .is_none_or(|state| state.workflow.phase == "design")
+        {
+            let planning = run_skill_or_ask(
+                checkout,
+                &job,
+                design_model,
+                "init-feature",
+                design_objective,
+                &decisions.prompt(&notes)?,
+            );
+            let acknowledged = decisions.reconcile(checkout, &job);
+            planning?;
+            acknowledged?;
+            feature = read_feature(checkout, &job.ticket)?;
+        }
+        let feature = feature.filter(|state| {
+            state.branch == job.branch
+                && state.base == job.baseline
+                && state.workflow.phase == "implement"
+        });
+        let Some(feature) = feature else {
+            anyhow::bail!("No prepared Scaffold feature. Inspect the worker output.");
+        };
+        eprintln!("pipeline-checkpoint design prepared");
+        // A revision always runs the skill: validation from before the new commits no longer applies.
+        if !decisions.0.pending.is_empty()
+            || review.is_some()
+            || !feature
+                .validation
+                .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
+        {
+            pipeline_core::diagnostics::Stage::Execution.report();
+            let delivery = run_skill_or_ask(
+                checkout,
+                &job,
+                implementation_model,
+                "feature-delivery",
+                "Implement the prepared Scaffold feature and run final feature checks.",
+                &decisions.prompt(&notes)?,
+            );
+            report_checkpoint(checkout, &job);
+            let acknowledged = decisions.reconcile(checkout, &job);
+            delivery?;
+            acknowledged?;
+            ensure!(
+                decisions.0.pending.is_empty(),
+                "Operator decision missing from retained context"
+            );
+        } else {
+            report_checkpoint(checkout, &job);
+        }
+        pipeline_core::diagnostics::Stage::Verification.report();
+        let checked: Checked = serde_json::from_str(&capture(
+            Command::new("node")
+                .args([
+                    "/opt/delivery/verification.mjs",
+                    "verify",
+                    &job.ticket,
+                    &job.branch,
+                    &job.baseline,
+                ])
+                .current_dir(checkout),
+        )?)?;
+        eprintln!("pipeline-checkpoint validation passed");
+        let reference = format!("refs/heads/{}", job.branch);
+        let pending = work.join("checked.bundle.tmp");
+        run(git(checkout)
+            .args(["bundle", "create"])
+            .arg(&pending)
+            .arg(reference))?;
+        fs::rename(pending, work.join("checked.bundle"))?;
+        Ok(checked)
     }
-    pipeline_core::diagnostics::Stage::Verification.report();
-    let checked: Checked = serde_json::from_str(&capture(
-        Command::new("node")
-            .args([
-                "/opt/delivery/verification.mjs",
-                "verify",
-                &job.ticket,
-                &job.branch,
-                &job.baseline,
-            ])
-            .current_dir(&checkout),
-    )?)?;
-    eprintln!("pipeline-checkpoint validation passed");
-    let reference = format!("refs/heads/{}", job.branch);
-    let pending = work.join("checked.bundle.tmp");
-    run(git(&checkout)
-        .args(["bundle", "create"])
-        .arg(&pending)
-        .arg(reference))?;
-    fs::rename(pending, work.join("checked.bundle"))?;
-    let pending = work.join("result.json.tmp");
-    fs::write(&pending, serde_json::to_vec_pretty(&checked)?)?;
-    fs::rename(pending, work.join("result.json"))?;
-    Ok(())
 }
 
 #[cfg(test)]
