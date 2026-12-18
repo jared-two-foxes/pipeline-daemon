@@ -2,9 +2,23 @@
 
 Exploratory design · [Daemon baseline](daemon-loop.md) · [Observed flows](current/02-flows.md)
 
-**One execution is one attempt to run Delivery Pipeline in a controlled environment.** Its responsibility ends when the outcome is recoverable and its resource obligations are settled. A delivery can span many executions. A single execution may implement many tasks.
+**One execution is one attempt to run a workload in a controlled environment.** Its responsibility ends when the outcome is recoverable and its resource obligations are settled. A delivery can span many executions. A single execution may implement many tasks.
 
 Start with a logical module inside the existing host. A network service, separate queue and new database are unnecessary to test this boundary.
+
+## Workload interface
+
+The [worker host](../../crates/worker/src/worker.rs) supplies a prepared workspace and invokes a workload once. Each implementation carries its own inputs and chooses its output type. The host keeps the environment alive through the call.
+
+| Contract | Meaning |
+|---|---|
+| Completed(output) | The caller receives the workload's typed result. Its meaning belongs to that workload. |
+| NeedsInput(question) | Return control to the caller so it can route the question. Resume with a fresh invocation against retained state. |
+| Error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
+
+The [Delivery Pipeline adapter](../../crates/worker/src/delivery_pipeline.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. Its entry point bridges the existing job files, result JSON and pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
+
+Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
 
 ## What moves behind the interface?
 
@@ -12,7 +26,7 @@ Start with a logical module inside the existing host. A network service, separat
 |---|---|
 | [Supervisor](../../crates/worker/src/supervisor.rs) | Move checkout preparation and branch synchronization to Workspace Manager. Keep bundle identity checks at artifact handoff. Move draft creation to Publisher. |
 | [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Runtime Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
-| [Worker](../../crates/worker/src/worker.rs) and [verification bridge](../../verification.mjs) | Isolate existing feature reads, skill invocation and evidence checks behind a Delivery adapter. Ultimately Delivery owns these decisions. |
+| [Delivery adapter](../../crates/worker/src/delivery_pipeline.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
 
 ## Internal boundaries
 

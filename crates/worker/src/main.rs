@@ -2,6 +2,7 @@
 //! container image and drives `pi` through the delivery-pipeline skills.
 
 mod decisions;
+mod delivery_pipeline;
 mod migrations;
 mod rust_tools;
 mod service_manifest;
@@ -107,7 +108,7 @@ fn run_cli() -> Result<()> {
             } else {
                 Default::default()
             };
-            worker::execute(design, implementation, tools, migrations, decisions)
+            delivery_pipeline::execute(design, implementation, tools, migrations, decisions)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;
