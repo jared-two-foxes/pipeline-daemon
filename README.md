@@ -4,7 +4,9 @@
 
 [Component and data ownership](docs/architecture/ownership.md) records the proposed boundaries for a delivery.
 
-[Daemon execution loop](docs/architecture/daemon-loop.md) describes the proposed scheduling decisions and external contracts.
+[Daemon execution loop](docs/architecture/daemon-loop.md) records the four external boundaries and scheduling policy.
+
+[Execution Service](docs/architecture/execution-service.md) explores how to run and recover one dispatch.
 
 See [Production deployment](deploy/README.md) for the Compose stack, HTTPS, WSL setup and recovery.
 

@@ -1,6 +1,6 @@
 # Daemon execution loop
 
-Proposed design · [Ownership](ownership.md) · [Current flows](current/02-flows.md)
+Design baseline · [Ownership](ownership.md) · [Current flows](current/02-flows.md)
 
 The daemon answers one question each time it wakes up. **Given the submission and the last confirmed outcome, what action is due now?** A job is the daemon's obligation to fulfil a submission. Delivery Pipeline owns the effort to produce the implementation. A job can span several dispatches of the same delivery.
 
@@ -14,7 +14,7 @@ flowchart TD
     L --> R[Record observation and schedule next wake]
     U -->|No| N{What is due?}
     N -->|Nothing| W[Wait for another event]
-    N -->|Implementation| D[Request a delivery run]
+    N -->|Implementation| D[Request execution]
     N -->|Human decision| H[Route the question]
     N -->|Publication| P[Request publication of the saved result]
     N -->|Obligations met| F[Close job with receipt]
@@ -30,18 +30,28 @@ Each request above starts with saving its intent. Acknowledgement may arrive imm
 
 ## Black boxes
 
-These are logical interfaces. A single process can implement several of them.
+The daemon owns submissions, scheduling, dispatch history and the decision to close a job. Its queue holds durable work, its scheduler decides when work is eligible, and its orchestrator chooses one action per wake. These are logical roles within one scheduling policy.
 
-| Concern | What the daemon provides | What the daemon receives | Hidden decisions |
+```mermaid
+flowchart LR
+    W[Work Source] -->|Problem or revision| D[Daemon]
+    D <-->|Run and outcome| E[Execution Service]
+    D <-->|Question and answer| I[Interaction Gateway]
+    D <-->|Result reference and receipt| P[Publisher]
+    E -->|Write| A[(Artifact Store)]
+    A -->|Read| P
+```
+
+| Boundary | Request | Response | Private concerns |
 |---|---|---|---|
-| Intake | Source reference and submitted settings | Captured problem, source revision, repository, configuration snapshot and requested output | Fetching and decoding the source |
-| Runtime supervisor | Dispatch ID, repository, environment specification and delivery request | Run handle, liveness, release confirmation or infrastructure failure | Checkout, isolation, provisioning, resource locks and cleanup |
-| Delivery Pipeline, invoked through runtime | Stable creation key or existing delivery ID, captured problem, policy and any answer or feedback | Delivery ID and a question, stopped outcome or verified result | Design, task selection, implementation, review, checkpoints, validation and internal retries |
-| Operator channel | Question ID, context and destination | Routing receipt and separately an authenticated answer | UI, transport and notification retries |
-| Publisher | Publication key, authorized target and verified result reference | Receipt with remote identity and head, rejection or uncertain outcome | Artifact integrity checks, Git operations and remote reconciliation |
-| Feedback intake | Publication reference and review policy | Admitted feedback with a stable identifier | Polling, permissions, deduplication and revision limits |
+| Work Source | Source reference or publication to monitor, admission policy | Captured problem or authorized revision with stable source identity | Source formats, polling, permissions and feedback deduplication |
+| Execution Service | Dispatch ID, creation key or delivery ID, problem, repository, submitted configuration, policy and optional answer or feedback | Execution handle, health, release status, question, stopped outcome, verified artifact reference or infrastructure failure | Workspace, runtime, delivery invocation and artifact retention |
+| Interaction Gateway | Question, approval request or notification with recipient and correlation ID | Routing receipt and separately an authenticated response | UI, transport and message retries |
+| Publisher | Publication key, authorized target and verified result reference | Receipt with remote identity and head, rejection or uncertain outcome | Integrity checks, Git operations and remote reconciliation |
 
-The daemon requests one run through the supervisor. The supervisor supplies the environment and baseline to Delivery and relays its outcome unchanged. A process exit describes the run. Only Delivery can say what happened to the implementation. The daemon never calls Scaffold, Conductor, Executor or Review.
+The Artifact Store is shared infrastructure. The daemon passes references. Execution preserves the bytes and the Publisher retrieves them. The daemon keeps the submitted configuration and requested output alongside the captured input.
+
+The [Execution Service](execution-service.md) is the only execution interface the daemon calls. It relays Delivery Pipeline's decision. Progress text, counters and diagnostic logs are available for display. Only explicit outcomes drive implementation decisions. A process exit or a full progress bar cannot authorize publication.
 
 ## One place for scheduling decisions
 
@@ -65,7 +75,7 @@ Serialize decisions per job. A sender can replay a saved request using its origi
 |---|---|---|
 | Submission accepted | Preserve the submitted configuration and output policy. Queue the first run using the job ID as a stable creation key so Delivery can return the same identity after a lost reply. | Capacity available |
 | Run accepted | Save handle and delivery ID when assigned. Reserve capacity until release is confirmed. | Result or liveness deadline |
-| Delivery requests input | Persist the question before routing it. Park the job and release compute once the supervisor confirms resumable state is safe. | Matching answer or notification retry |
+| Delivery requests input | Persist the question before routing it. Park the job. Execution preserves resumable state and reports release. | Matching answer or notification retry |
 | Answer received | Save once against the open question. Resume the same delivery when released. Retain the answer until Delivery acknowledges application. | Run outcome |
 | Delivery stopped | Keep the cause and permitted recovery options. Schedule a retry only if allowed by both Delivery and dispatch policy. Otherwise expose the blocker or close a definitive failure. | Retry deadline or authorized intervention |
 | Infrastructure failed before work began | Retry with bounded backoff after release. Report exhaustion with the original cause. | Retry deadline |

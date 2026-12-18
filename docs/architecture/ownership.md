@@ -71,6 +71,8 @@ The daemon can display optional task progress. It should still work if Scaffold 
 
 ## 4. What crosses the daemon boundary?
 
+The [daemon baseline](daemon-loop.md) groups the execution exchanges below behind the Execution Service. Directions indicate the original producer and final consumer of each fact. The daemon communicates with Delivery through that service.
+
 | Direction | Minimum information for the caller | Private to the implementation loop |
 |---|---|---|
 | Daemon → Delivery | Delivery ID, work reference and captured input, repository and baseline, environment handle, execution policy, pending answers or feedback | Task selection, skill choice, receipt hydration |
