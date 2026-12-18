@@ -21,6 +21,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test worker extension
+        run: node --test worker/delivery-ready.test.mjs
       - name: Build
         run: cargo build --locked --all-targets
       - name: Test
