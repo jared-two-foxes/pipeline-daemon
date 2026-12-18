@@ -1,16 +1,17 @@
 use super::*;
 use std::os::unix::process::ExitStatusExt;
 
-fn service_lock(path: PathBuf) -> JobLock {
+fn service_lock(path: PathBuf, cleanup: &mut Cleanup) -> JobLock<'_> {
     fs::create_dir(&path).unwrap();
-    JobLock { directory: path, worker_may_be_running: false, service: None }
+    JobLock { cleanup, directory: path, worker_may_be_running: false, service: None }
 }
 
 #[test]
 fn no_manifest_leaves_worker_unmanaged() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("job.lock");
-    let mut lock = service_lock(path.clone());
+    let mut cleanup = Cleanup::Pending;
+    let mut lock = service_lock(path.clone(), &mut cleanup);
     lock.prepare_service(None).unwrap();
     let mut command = Command::new("docker");
     command.arg("run");
@@ -18,8 +19,9 @@ fn no_manifest_leaves_worker_unmanaged() {
     assert_eq!(command.get_args().count(), 1);
     assert_eq!(command.get_envs().count(), 0);
     assert!(!path.join("services").exists());
-    assert!(!lock.worker_exited(ExitStatus::from_raw(0)).unwrap());
+    lock.worker_exited(ExitStatus::from_raw(0));
     drop(lock);
+    assert_eq!(cleanup, Cleanup::Complete);
     assert!(!path.exists());
 }
 
@@ -27,11 +29,13 @@ fn no_manifest_leaves_worker_unmanaged() {
 fn retains_ownership_when_worker_stop_is_uncertain() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("job.lock");
-    let mut lock = service_lock(path.clone());
+    let mut cleanup = Cleanup::Pending;
+    let mut lock = service_lock(path.clone(), &mut cleanup);
     fs::write(path.join("services"), "network=fixture\npostgres=fixture\n").unwrap();
     lock.worker_may_be_running = true;
-    assert!(lock.worker_exited(ExitStatus::from_raw(1 << 8)).is_err());
+    lock.worker_exited(ExitStatus::from_raw(1 << 8));
     drop(lock);
+    assert_eq!(cleanup, Cleanup::Failed);
     assert!(path.join("services").is_file());
 }
 
@@ -40,7 +44,8 @@ fn retains_ownership_when_worker_stop_is_uncertain() {
 fn docker_dispatch() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("job.lock");
-    let mut lock = service_lock(path.clone());
+    let mut cleanup = Cleanup::Pending;
+    let mut lock = service_lock(path.clone(), &mut cleanup);
     lock.prepare_service(Some(PostgresSpec { database: "dispatch_test".into(), allow_create_database: false, migrations: None }))?;
     let lease = fs::read_to_string(path.join("services"))?;
     let service = lock.service.as_ref().context("No service was recorded")?;
@@ -54,7 +59,8 @@ fn docker_dispatch() -> Result<()> {
     let output = client.args(["docker.io/library/postgres:16", "-ec",
         "psql -X -At -v ON_ERROR_STOP=1 \"$DATABASE_URL\" -c 'SELECT current_database()'; exit 75"])
         .output()?;
-    ensure!(lock.worker_exited(output.status)?, "Expected the input pause outcome");
+    ensure!(output.status.code() == Some(75), "Expected pause, got {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    lock.worker_exited(output.status);
     ensure!(output.stdout == b"dispatch_test\n", "Worker-side database connection did not work");
     drop(lock);
     ensure!(!path.exists(), "Released service should not retain the job lock");

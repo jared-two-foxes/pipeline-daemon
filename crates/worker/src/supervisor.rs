@@ -4,10 +4,11 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use pipeline_core::{
-    input::{clear_input_request, read_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
+    input::{clear_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
     process::run,
     validate::{validate_base, validate_inputs},
 };
+use execution_protocol::{Cleanup, ExecutionOutcome, ExecutionResult, Incident, Outcome, WORKER_FILE};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -15,13 +16,14 @@ use std::{
     process::{Command, ExitStatus},
 };
 
-struct JobLock {
+struct JobLock<'a> {
+    cleanup: &'a mut Cleanup,
     directory: PathBuf,
     worker_may_be_running: bool,
     service: Option<PostgresService>,
 }
 
-impl JobLock {
+impl JobLock<'_> {
     fn prepare_service(&mut self, spec: Option<PostgresSpec>) -> Result<()> {
         if let Some(spec) = spec {
             let service = PostgresService::new(spec)?;
@@ -47,18 +49,16 @@ impl JobLock {
         Ok(())
     }
 
-    fn worker_exited(&mut self, status: ExitStatus) -> Result<bool> {
-        let needs_input = status.code() == Some(NEEDS_INPUT_EXIT);
-        ensure!(status.success() || needs_input, "docker exited with {status}");
-        // Other exits are handled by Drop, which confirms that the worker stopped.
-        self.worker_may_be_running = false;
-        self.clean_service().context("Cleaning up worker services")?;
-        Ok(needs_input)
+    fn worker_exited(&mut self, status: ExitStatus) {
+        if status.success() || status.code() == Some(NEEDS_INPUT_EXIT) {
+            self.worker_may_be_running = false;
+        }
     }
 }
 
-impl Drop for JobLock {
+impl Drop for JobLock<'_> {
     fn drop(&mut self) {
+        *self.cleanup = Cleanup::Failed;
         let cid = self.directory.join("cid");
         if self.worker_may_be_running && !worker_removed(&cid) {
             eprintln!(
@@ -73,7 +73,10 @@ impl Drop for JobLock {
         }
         let _ = fs::remove_file(cid);
         let _ = fs::remove_file(self.directory.join("services"));
-        let _ = fs::remove_dir(&self.directory);
+        match fs::remove_dir(&self.directory) {
+            Ok(()) => *self.cleanup = Cleanup::Complete,
+            Err(error) => eprintln!("Could not release {}: {error}", self.directory.display()),
+        }
     }
 }
 
@@ -134,7 +137,9 @@ pub fn execute(
     implementation_model: &str,
     review_model: Option<&str>,
     publish: bool,
+    report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
+    report.cleanup = Cleanup::Complete;
     let Unit { repository, base, source, ticket, config, decisions } = unit;
     let payload = if decisions {
         let input: pipeline_core::decisions::Dispatch = serde_json::from_reader(std::io::stdin().lock())?;
@@ -177,6 +182,7 @@ pub fn execute(
     let lock_path = parent.join(format!("{ticket}.lock"));
     fs::create_dir(&lock_path).with_context(|| format!("Acquiring {}", lock_path.display()))?;
     let mut lock = JobLock {
+        cleanup: &mut report.cleanup,
         directory: lock_path.clone(),
         worker_may_be_running: false,
         service: None,
@@ -203,6 +209,8 @@ pub fn execute(
     eprintln!("pipeline-checkpoint checkout prepared");
     pipeline_core::diagnostics::Stage::Provisioning.report();
     let mut service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
+    let report_path = work.join(WORKER_FILE);
+    stage(&report_path, None)?;
     let result = work.join("result.json");
     if result.symlink_metadata().is_ok() {
         fs::remove_file(&result)?;
@@ -289,7 +297,6 @@ pub fn execute(
     if decisions {
         command.arg("--interactive").stdin(std::process::Stdio::piped());
     }
-    lock.worker_may_be_running = true;
     command.args([
         "--mount",
         &format!("type=bind,src={},dst=/job", work.display()),
@@ -306,19 +313,41 @@ pub fn execute(
         command.arg(serde_json::to_string(&spec)?);
     }
     let mut child = command.spawn().context("Starting docker")?;
+    lock.worker_may_be_running = true;
+    report.outcome = ExecutionOutcome::Unknown;
+    report.incident = Some(Incident::Transport);
     let sent = payload.map(|bytes| {
         use std::io::Write;
         child.stdin.take().expect("piped decision input").write_all(&bytes)
     });
     let status = child.wait().context("Waiting for docker")?;
+    lock.worker_exited(status);
+    let worker = ExecutionResult::<Checked>::read(&report_path)
+        .context("Missing or invalid worker execution result")?;
+    ensure!(worker.cleanup == Cleanup::Pending, "Worker cannot certify host cleanup");
+    report.outcome = worker.outcome;
     sent.transpose().context("Sending operator decisions")?;
-    if lock.worker_exited(status)? {
-        let question = read_input_request(&work.join("repo"))?
-            .unwrap_or_else(|| "The worker stopped for a decision without a question.".into());
-        return Err(NeedsInput(question).into());
+    if let Some(incident) = worker.incident {
+        report.incident = Some(incident);
+        bail!("Worker {incident:?} failure ({status})");
     }
+    let ExecutionOutcome::Reported(outcome) = &report.outcome else {
+        bail!("Missing workload outcome ({status})");
+    };
+    let checked = match outcome {
+        Outcome::Completed(checked) if status.success() => checked,
+        Outcome::NeedsInput(question) if status.code() == Some(NEEDS_INPUT_EXIT) => {
+            report.incident = None;
+            return Err(NeedsInput(question.clone()).into());
+        }
+        Outcome::Failed { .. } | Outcome::Blocked { .. } | Outcome::Cancelled if status.code() == Some(1) => {
+            report.incident = None;
+            bail!("Workload stopped ({status})");
+        }
+        _ => bail!("Inconsistent worker execution result ({status})"),
+    };
+    report.incident = Some(Incident::Verification);
     pipeline_core::diagnostics::Stage::Verification.report();
-    let checked: Checked = serde_json::from_slice(&fs::read(&result)?)?;
     ensure!(
         checked.ticket == ticket
             && checked.branch == job.branch
@@ -329,7 +358,13 @@ pub fn execute(
         "Invalid checked result"
     );
     let bundle = work.join("checked.bundle");
-    check_bundle(&bundle, &job, &checked, &remote, publish)?;
+    // Preserve the standalone checked-result file as a projection of the report.
+    let mut export = tempfile::NamedTempFile::new_in(&work)?;
+    serde_json::to_writer_pretty(&mut export, checked)?;
+    check_bundle(&bundle, &job, checked, &remote, publish, &mut report.incident)?;
+    report.incident = Some(Incident::Transport);
+    export.persist(&result)?;
+    report.incident = None;
     println!("{}\n{}", result.display(), bundle.display());
     Ok(())
 }
@@ -379,6 +414,7 @@ fn check_bundle(
     checked: &Checked,
     remote: &str,
     publish: bool,
+    incident: &mut Option<Incident>,
 ) -> Result<()> {
     let staging = tempfile::tempdir()?;
     let directory = staging.path();
@@ -396,6 +432,7 @@ fn check_bundle(
     eprintln!("pipeline-checkpoint bundle checked");
     if publish {
         pipeline_core::diagnostics::Stage::Publication.report();
+        *incident = Some(Incident::Publication);
         publish_draft(directory, job, checked, remote, &reference)?;
     }
     Ok(())

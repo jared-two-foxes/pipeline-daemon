@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/workload-protocol",
+    "crates/execution-protocol",
     "crates/execution-host",
     "crates/delivery-adapter",
     "crates/pipeline-core",

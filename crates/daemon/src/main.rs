@@ -1,6 +1,7 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
 use anyhow::{bail, ensure, Context, Result};
+mod result;
 mod env_file;
 mod github;
 mod notify;
@@ -8,7 +9,7 @@ mod notify;
 use pipeline_core::{
     diagnostics::{Stage, Trace},
     decisions::{token, Dispatch, ACK_PREFIX},
-    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER, REVIEW_ENV},
+    input::{ANSWER_ENV, REVIEW_ENV},
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
 };
@@ -89,8 +90,7 @@ fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl
     }
 }
 
-/// Runs the worker and returns the state to record. Stderr is forwarded to the daemon's
-/// log, and the worker's input request marker is captured from it.
+/// Only the private supervisor result can authorize completion or a pause.
 fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (State, String) {
     trace.start(Stage::Startup);
     // Run the worker in a separate process group so a terminal signal reaches the daemon
@@ -112,6 +112,11 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let Ok(directory) = tempfile::tempdir() else {
+        return (State::Blocked, "Cannot allocate execution result directory".into());
+    };
+    let result_path = directory.path().join("result.json");
+    command.env(execution_protocol::RESULT_ENV, &result_path);
     command.env_remove(ANSWER_ENV);
     let mut input = None;
     let mut pending = job.pending_ids();
@@ -142,7 +147,6 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
         forward(stdout, std::io::stdout(), |line| hints.hint(line));
         hints
     });
-    let mut question = None;
     forward(stderr, std::io::stderr(), |line| {
         if let Some(ack) = line.strip_prefix(ACK_PREFIX) {
             let Some((proof, value)) = ack.split_once(' ') else { return };
@@ -151,10 +155,6 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
             match queue.acknowledge(job.id, job.attempts, &[id]) {
                 Ok(()) => pending.retain(|value| *value != id),
                 Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),
-            }
-        } else if let Some(encoded) = line.strip_prefix(NEEDS_INPUT_MARKER) {
-            if let Ok(text) = serde_json::from_str::<String>(encoded) {
-                question = Some(text);
             }
         } else {
             trace.observe(line);
@@ -168,14 +168,7 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
         trace.merge_output(hints);
     }
     match status {
-        Ok(status) if status.success() && !pending.is_empty() =>
-            (State::Blocked, "Worker did not acknowledge all pending decisions".into()),
-        Ok(status) if status.success() => (State::Done, status.to_string()),
-        Ok(status) if status.code() == Some(NEEDS_INPUT_EXIT) => (
-            State::AwaitingInput,
-            question.unwrap_or_else(|| "The worker stopped for a decision without a question.".into()),
-        ),
-        Ok(status) => (State::Blocked, status.to_string()),
+        Ok(status) => result::resolve(&result_path, status.code(), pending.is_empty(), trace),
         Err(error) => (State::Blocked, format!("Waiting for worker: {error}")),
     }
 }

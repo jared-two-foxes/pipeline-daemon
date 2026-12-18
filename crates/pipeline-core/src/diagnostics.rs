@@ -50,6 +50,8 @@ pub struct Attempt {
     pub reason: String,
     pub recovery: Option<String>,
     pub log: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_failed: Option<bool>,
 }
 
 #[derive(Default)]
@@ -57,11 +59,16 @@ pub struct Trace {
     stage: Stage,
     task_commit: Option<String>,
     checkpoint: Option<String>,
+    cleanup_failed: Option<bool>,
     log: Vec<String>,
     cause: Option<(Stage, &'static str)>,
 }
 
 impl Trace {
+    pub fn record_cleanup(&mut self, failed: bool) {
+        self.cleanup_failed = Some(failed);
+    }
+
     fn event(&mut self, message: String) {
         if self.log.len() < 32 && self.log.last() != Some(&message) {
             self.log.push(message);
@@ -240,6 +247,7 @@ impl Trace {
             reason,
             recovery,
             log: self.log,
+            cleanup_failed: self.cleanup_failed,
         }
     }
 }

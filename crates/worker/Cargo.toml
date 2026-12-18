@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+execution-protocol = { path = "../execution-protocol" }
 delivery-adapter = { path = "../delivery-adapter" }
 execution-host = { path = "../execution-host" }
 workload-protocol = { path = "../workload-protocol" }

@@ -15,6 +15,9 @@ flowchart TD
     B[linear-ticket-worker] --> H[execution-host]
     B --> A[delivery-adapter]
     B --> P[workload-protocol]
+    B --> X[execution-protocol]
+    D[pipeline-daemon] --> X
+    X --> P
     H --> P
     A --> P
     A --> C[pipeline-core]
@@ -32,9 +35,9 @@ The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.r
 | Cancelled | The workload confirms cancellation. |
 | Invocation error | Propagate the cause. The host cannot infer whether work is safe to repeat. |
 
-The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and translates the outcome to the existing result JSON or pause exit convention. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
+The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and records the typed outcome for the worker process. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
 
-The current adapter produces completion, a question or an invocation error. The legacy process interface maps blocked, failed and cancelled reports to ordinary errors until a richer transport exists. Only this in-process boundary is implemented. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
+The current adapter produces completion, a question or an invocation error. The [execution result contract](execution-result.md) carries all five outcomes across process boundaries. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
 
 ## What moves behind the interface?
 

@@ -167,6 +167,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "execution-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "workload-protocol",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -470,6 +480,7 @@ dependencies = [
  "anyhow",
  "delivery-adapter",
  "execution-host",
+ "execution-protocol",
  "getrandom 0.4.3",
  "pipeline-core",
  "serde",
@@ -585,6 +596,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dotenvy",
+ "execution-protocol",
  "libc",
  "pipeline-core",
  "serde",

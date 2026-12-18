@@ -266,7 +266,7 @@ cargo test --locked -p linear-ticket-worker service_runtime::tests::docker_lifec
 
 The default job directory is `.ticket-worker/OWNER/REPO/REFERENCE/`. It contains the dedicated checkout and, on a passed run, `result.json` and `checked.bundle`. Use `TICKET_WORKER_STATE` to choose a different root. The default worker timeout is one hour. Set `TICKET_WORKER_TIMEOUT` in seconds to override it.
 
-Repeat the same command to resume from persisted Scaffold state or to reuse a current passing result. Stop and inspect a blocked run before changing scope or baseline. If cleanup cannot confirm the container has stopped, it keeps the lock and any recorded `cid`. Before removing the lock, verify in Docker that no worker is still using the checkout. If the container ID is unavailable, inspect containers for the job directory bind mount. A failed invocation may retain an older bundle for inspection. Use the exit status and the current `result.json` to identify a successful run.
+Repeat the same command to resume from persisted Scaffold state or to reuse a current passing result. Stop and inspect a blocked run before changing scope or baseline. If cleanup cannot confirm the container has stopped, it keeps the lock and any recorded `cid`. Before removing the lock, verify in Docker that no worker is still using the checkout. If the container ID is unavailable, inspect containers for the job directory bind mount. A failed invocation may retain an older bundle for inspection. The supervisor checks the worker report and Git bundle before exporting `result.json`. See the [execution result contract](docs/architecture/execution-result.md).
 
 Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. A remote branch at another commit blocks publication.
 
@@ -347,13 +347,12 @@ Give the service account exclusive write access to both state directories
 and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
 repository and ticket. The Rust supervisor owns checkout reuse, container
-timeouts, cleanup, and result verification. A queue job is done when the
-supervisor exits successfully. Daemon dispatch publishes a draft PR for each
+timeouts, cleanup, and result verification. A queue job requires a confirmed completion report, matching successful exit and acknowledged decisions. Upgrade the daemon, supervisor and worker image together. Older workers that omit the structured result will block the job. Daemon dispatch publishes a draft PR for each
 successful ticket run, using `--publish`. Set `PIPELINE_PUBLISH=0` to turn this off.
 Publishing needs host Git push access and `gh` write access to the repository.
 
-When the model needs a human decision, the worker stops with exit status 75
-and the job enters `awaiting_input`. The daemon logs the question, stores it in
+When the model needs a human decision, a structured question and exit status 75
+move the job into `awaiting_input`. The daemon logs the question, stores it in
 `pipeline-daemon status JOB_ID`, and continues with the next queued job. Answer it with:
 
 ```sh
