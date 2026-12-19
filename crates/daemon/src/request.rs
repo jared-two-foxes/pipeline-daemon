@@ -1,6 +1,6 @@
 //! Project a claimed job onto the execution boundary. Keep queue state local.
 use anyhow::Result;
-use execution_protocol::{DispatchId, ExecutionPolicy, ExecutionRequest, Version, WorkspaceSpec};
+use execution_protocol::{ExecutionPolicy, ExecutionRequest, Version, WorkspaceSpec};
 use pipeline_core::{
     decisions::{token, Dispatch},
     delivery::{self, DeliveryInput, Workload},
@@ -8,7 +8,10 @@ use pipeline_core::{
     queue::Job,
 };
 
-pub fn prepare(job: &Job) -> Result<(DispatchId, String, Vec<u8>)> {
+type Request<'a> =
+    ExecutionRequest<&'a Option<pipeline_core::config::Config>, Workload<DeliveryInput>>;
+
+pub fn prepare(job: &Job) -> Result<(Request<'_>, String)> {
     let pending = job.pending()?;
     let nonce = if pending.is_empty() {
         String::new()
@@ -39,6 +42,5 @@ pub fn prepare(job: &Job) -> Result<(DispatchId, String, Vec<u8>)> {
             timeout_seconds: delivery::timeout()?,
         },
     };
-    let bytes = request.encode()?;
-    Ok((request.dispatch_id, nonce, bytes))
+    Ok((request, nonce))
 }

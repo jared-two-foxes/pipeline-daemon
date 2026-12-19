@@ -379,7 +379,7 @@ the ID form in clients. Answering moves the decision from `requested` to
 `pending` and requeues the job. A failed startup or an unacknowledged run
 leaves it pending. More questions can coexist with earlier pending answers.
 
-The daemon sends the [execution request](docs/architecture/execution-request.md) through stdin. It includes only pending decisions. The worker
+The daemon uses the [execution client](docs/architecture/execution-client.md) to send the [execution request](docs/architecture/execution-request.md) through stdin. It includes only pending decisions. The worker
 checks the current Scaffold design and recorded task contexts before prompting
 and after each skill. Delivery records the decision reference alongside a
 summary of its effect. Continuations use structured `contextUpdates`.
