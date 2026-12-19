@@ -11,7 +11,7 @@ use pipeline_core::{
     delivery::Workload, validate::validate_base,
 };
 use execution_protocol::{Cleanup, ExecutionOutcome, ExecutionResult, Incident, Outcome, WORKER_FILE};
-use serde::Deserialize;
+use publication_target::Target;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -169,7 +169,7 @@ pub fn execute(
     );
 
     let remote = format!("https://github.com/{repository}.git");
-    let branch = format!("ticket-worker/{}", ticket.to_ascii_lowercase());
+    let branch = Target::new(repository, base, ticket).branch;
     let mut job = Job {
         repository: repository.into(),
         base: base.into(),
@@ -451,15 +451,6 @@ fn is_ancestor(directory: &Path, ancestor: &str, descendant: &str) -> Result<boo
         .success())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PullRequest {
-    url: String,
-    head_ref_oid: String,
-    is_cross_repository: bool,
-    state: String,
-}
-
 /// Publishes the checked commit. A new commit only moves the remote branch forward, so
 /// reviewer commits are never overwritten.
 fn publish_draft(
@@ -469,33 +460,18 @@ fn publish_draft(
     remote: &str,
     reference: &str,
 ) -> Result<()> {
-    let raw = capture(Command::new("gh").args([
-        "pr",
-        "list",
-        "--repo",
-        &job.repository,
-        "--head",
-        &job.branch,
-        "--base",
-        &job.base,
-        "--state",
-        "all",
-        "--json",
-        "url,headRefOid,isCrossRepository,state",
-    ]))?;
-    let prs: Vec<PullRequest> = serde_json::from_str(&raw)?;
-    let existing: Vec<_> = prs.iter().filter(|pr| !pr.is_cross_repository).collect();
-    if let [pr] = existing.as_slice() {
-        if pr.head_ref_oid == checked.head {
+    let target = Target::new(&job.repository, &job.base, &job.ticket);
+    ensure!(target.branch == job.branch, "Publication branch mismatch");
+    let existing = target.lookup()?;
+    if let Some(pr) = &existing {
+        if pr.head == checked.head {
             println!("{}", pr.url);
             return Ok(());
         }
         ensure!(
-            pr.state == "OPEN",
+            pr.state == publication_target::State::Open,
             "The pull request for this branch is closed. Reopen it or start a new ticket run."
         );
-    } else {
-        ensure!(existing.is_empty(), "An existing PR uses this branch with ambiguous history");
     }
     let published = capture(git(directory).args(["ls-remote", "--refs", remote, reference]))?;
     if published.is_empty() {
@@ -513,7 +489,7 @@ fn publish_draft(
             run(git(directory).args(["push", remote, &format!("{}:{reference}", checked.head)]))?;
         }
     }
-    if let [pr] = existing.as_slice() {
+    if let Some(pr) = existing {
         println!("{}", pr.url);
         return Ok(());
     }

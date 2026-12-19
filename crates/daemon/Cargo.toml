@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+publication-target = { path = "../publication-target" }
 notification-delivery = { path = "../notification-delivery" }
 review-policy = { path = "../review-policy" }
 execution-client = { path = "../execution-client" }
