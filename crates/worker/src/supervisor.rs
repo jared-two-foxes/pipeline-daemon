@@ -289,7 +289,7 @@ pub fn execute(
         "Worker cannot certify host cleanup"
     );
     ensure!(
-        worker.dispatch_id == report.dispatch_id,
+        worker.artifact.is_none() && worker.dispatch_id == report.dispatch_id,
         "Worker reported a different dispatch"
     );
     report.outcome = worker.outcome;
@@ -330,15 +330,17 @@ pub fn execute(
     // Preserve the standalone checked-result file as a projection of the report.
     let mut export = tempfile::NamedTempFile::new_in(&work)?;
     serde_json::to_writer_pretty(&mut export, checked)?;
-    check_bundle(
-        &bundle,
-        &job,
-        checked,
-        &remote,
-        publish,
-        &mut report.incident,
-        &emit,
-    )?;
+    let store = artifact_store::Store::from_env();
+    let dispatch = report.dispatch_id.as_ref().context("Missing dispatch identity")?;
+    let artifact = store.save(&job.repository, &job.base, dispatch.as_str(), checked, &bundle)?;
+    emit(Observation::Checkpoint(Checkpoint::BundleChecked));
+    if publish {
+        emit(Observation::Stage(Stage::Publication));
+        report.incident = Some(Incident::Publication);
+        let (_, receipt) = publisher::publish(&store, &artifact, &job.repository, &job.base, &job.ticket)?;
+        println!("{}", receipt.url);
+    }
+    report.artifact = Some(artifact);
     report.incident = Some(Incident::Transport);
     export.persist(&result)?;
     report.incident = None;
@@ -411,37 +413,6 @@ fn prepare(work: &Path, remote: &str, job: &mut Job) -> Result<()> {
     Ok(())
 }
 
-fn check_bundle(
-    bundle: &Path,
-    job: &Job,
-    checked: &Checked,
-    remote: &str,
-    publish: bool,
-    incident: &mut Option<Incident>,
-    emit: &dyn Fn(Observation),
-) -> Result<()> {
-    let staging = tempfile::tempdir()?;
-    let directory = staging.path();
-    let reference = format!("refs/heads/{}", job.branch);
-    run(git(directory).args(["init", "--bare", "--quiet"]))?;
-    run(git(directory)
-        .args(["fetch", "--no-tags"])
-        .arg(bundle)
-        .arg(format!("{reference}:{reference}")))?;
-    ensure!(
-        capture(git(directory).args(["rev-parse", &reference]))? == checked.head,
-        "Bundle head mismatch"
-    );
-    run(git(directory).args(["merge-base", "--is-ancestor", &job.baseline, &checked.head]))?;
-    emit(Observation::Checkpoint(Checkpoint::BundleChecked));
-    if publish {
-        emit(Observation::Stage(Stage::Publication));
-        *incident = Some(Incident::Publication);
-        publish_draft(directory, job, checked, remote, &reference)?;
-    }
-    Ok(())
-}
-
 /// Brings the checkout up to the PR branch without losing commits. The remote may hold
 /// reviewer commits, so the checkout only fast-forwards. Divergence blocks the run.
 fn sync_pull_request_branch(checkout: &Path, branch: &str) -> Result<()> {
@@ -464,68 +435,6 @@ fn is_ancestor(directory: &Path, ancestor: &str, descendant: &str) -> Result<boo
         .status()
         .context("Starting git merge-base")?
         .success())
-}
-
-/// Publishes the checked commit. A new commit only moves the remote branch forward, so
-/// reviewer commits are never overwritten.
-fn publish_draft(
-    directory: &Path,
-    job: &Job,
-    checked: &Checked,
-    remote: &str,
-    reference: &str,
-) -> Result<()> {
-    let target = Target::new(&job.repository, &job.base, &job.ticket);
-    ensure!(target.branch == job.branch, "Publication branch mismatch");
-    let existing = target.lookup()?;
-    if let Some(pr) = &existing {
-        if pr.head == checked.head {
-            println!("{}", pr.url);
-            return Ok(());
-        }
-        ensure!(
-            pr.state == publication_target::State::Open,
-            "The pull request for this branch is closed. Reopen it or start a new ticket run."
-        );
-    }
-    let published = capture(git(directory).args(["ls-remote", "--refs", remote, reference]))?;
-    if published.is_empty() {
-        run(git(directory).args([
-            "push",
-            &format!("--force-with-lease={reference}:"),
-            remote,
-            &format!("{}:{reference}", checked.head),
-        ]))?;
-    } else {
-        let remote_head = published.split('\t').next().unwrap_or_default();
-        if remote_head != checked.head {
-            run(git(directory).args(["merge-base", "--is-ancestor", remote_head, &checked.head]))
-                .context("The remote branch has commits this run does not include")?;
-            run(git(directory).args(["push", remote, &format!("{}:{reference}", checked.head)]))?;
-        }
-    }
-    if let Some(pr) = existing {
-        println!("{}", pr.url);
-        return Ok(());
-    }
-    run(Command::new("gh").args([
-        "pr",
-        "create",
-        "--repo",
-        &job.repository,
-        "--head",
-        &job.branch,
-        "--base",
-        &job.base,
-        "--draft",
-        "--title",
-        &format!("{} delivery prototype", job.ticket),
-        "--body",
-        &format!(
-            "Refs {}\n\nScaffold validation: `{}` at `{}`.",
-            job.ticket, checked.status, checked.head
-        ),
-    ]))
 }
 
 #[cfg(test)]

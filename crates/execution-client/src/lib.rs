@@ -11,7 +11,6 @@ use std::{
 
 pub struct Supervisor<'a> {
     pub worker: &'a Path,
-    pub publish: bool,
     pub remove_env: &'a [&'a str],
 }
 
@@ -46,9 +45,6 @@ impl Supervisor<'_> {
         let result_path = directory.path().join("result.json");
         let mut command = Command::new(self.worker);
         command.arg("dispatch");
-        if self.publish {
-            command.arg("--publish");
-        }
         for name in self.remove_env {
             command.env_remove(name);
         }
@@ -172,7 +168,6 @@ fn rejects_missing_and_stale_reports_even_after_successful_exit() {
     let worker = dir.path().join("worker");
     let client = Supervisor {
         worker: &worker,
-        publish: false,
         remove_env: &[],
     };
     let request = ExecutionRequest {

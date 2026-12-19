@@ -21,6 +21,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
+name = "artifact-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "artifact-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "artifact-protocol",
+ "ring",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,6 +142,7 @@ name = "delivery-adapter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "artifact-protocol",
  "pipeline-core",
  "serde",
  "serde_json",
@@ -179,6 +198,7 @@ dependencies = [
 name = "execution-protocol"
 version = "0.1.0"
 dependencies = [
+ "artifact-protocol",
  "serde",
  "serde_json",
  "tempfile",
@@ -487,12 +507,14 @@ name = "linear-ticket-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "artifact-store",
  "delivery-adapter",
  "execution-host",
  "execution-protocol",
  "getrandom 0.4.3",
  "pipeline-core",
  "publication-target",
+ "publisher",
  "serde",
  "serde_json",
  "tempfile",
@@ -601,6 +623,7 @@ name = "pipeline-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "artifact-protocol",
  "getrandom 0.4.3",
  "notification-delivery",
  "serde",
@@ -616,6 +639,8 @@ name = "pipeline-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "artifact-protocol",
+ "artifact-store",
  "dotenvy",
  "execution-client",
  "execution-protocol",
@@ -623,6 +648,7 @@ dependencies = [
  "notification-delivery",
  "pipeline-core",
  "publication-target",
+ "publisher",
  "review-policy",
  "serde",
  "serde_json",
@@ -656,6 +682,16 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "publisher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "artifact-protocol",
+ "artifact-store",
+ "publication-target",
 ]
 
 [[package]]

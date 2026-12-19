@@ -10,19 +10,18 @@ one is open.
 
 ## Ownership
 
-The worker checks the bundle and compares the checked head to any existing PR.
-It owns Git writes and draft creation. The daemon independently looks up the
-target after successful execution and [decides the job state](../../crates/daemon/src/publication.rs).
-It keeps the PR number in the existing queue record.
+The [publisher](verified-artifacts.md) owns Git writes and draft creation.
+It requires one exact head match before returning a receipt. The daemon owns
+review policy and keeps the receipt with the output that produced it.
+When publishing is disabled, discovery remains read-only.
 
 | Discovery | Publication requested | Publication disabled |
 | --- | --- | --- |
 | One open PR | Await review | Await review |
 | One merged or closed PR | Finish with its status | Finish with its status |
-| No matching PR | Block | Finish |
+| No matching PR | Push, create draft and confirm | Finish |
 | Ambiguous history or lookup failure | Block | Log the error and finish |
 
 A lookup failure can follow a successful push or draft creation. Inspect GitHub
-and the host's CLI access before requeueing. The daemon never retries publication
-during lookup. Discovery gives a snapshot of the target. Durable publication receipts remain future work.
-The remote branch may have advanced since the worker checked the commit.
+and the host's CLI access before requeueing. Requeueing a pending output repeats discovery from the retained artifact.
+An existing exact match needs no additional push or PR creation.

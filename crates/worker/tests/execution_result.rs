@@ -141,7 +141,7 @@ sys.exit(75)
     fs::write(&input, serde_json::to_vec(&incoming).unwrap()).unwrap();
     let result = dir.join("dispatch-result");
     let output = Command::new(env!("CARGO_BIN_EXE_linear-ticket-worker"))
-        .args(["dispatch", "--publish"])
+        .arg("dispatch")
         .env("IMPLEMENTATION_MODEL", "fixture")
         .env("TICKET_WORKER_STATE", dir)
         .env("LINEAR_API_KEY", "provider-secret")
@@ -211,6 +211,18 @@ json.dump(result,open("owner/repo/SA-1/execution.json","w"))'"#;
         "refs/heads/ticket-worker/sa-1",
     ]);
     let verified = run(success, 0);
+    let artifact = verified.artifact.as_ref().unwrap();
+    assert_eq!(artifact.head, head);
+    assert_eq!(
+        artifact.dispatch_id,
+        verified.dispatch_id.as_ref().unwrap().as_str()
+    );
+    let snapshot = dir.join("artifacts").join(&artifact.id);
+    assert!(snapshot.join("manifest.json").is_file());
+    assert_eq!(
+        fs::read(snapshot.join("checked.bundle")).unwrap(),
+        fs::read(work.join("checked.bundle")).unwrap()
+    );
     assert_eq!(verified.outcome, completed.outcome);
     assert_eq!(verified.incident, None);
     assert_eq!(verified.cleanup, Cleanup::Complete);

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+artifact-protocol = { path = "../artifact-protocol" }
 workload-protocol = { path = "../workload-protocol" }
 anyhow = "1"
 pipeline-core = { path = "../pipeline-core" }

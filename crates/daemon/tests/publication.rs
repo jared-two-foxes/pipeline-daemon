@@ -27,11 +27,39 @@ fn successful_execution_requires_unambiguous_discovery_when_publishing() {
             (
                 "worker",
                 r#"#!/usr/bin/env python3
-import json,sys,os
+import json,sys,os,hashlib,subprocess,pathlib
+assert sys.argv[1:] == ["dispatch"]
+def git(*args):
+    return subprocess.check_output(["git","-c","user.name=test","-c","user.email=test@example.org",*args]).decode().strip()
+branch="ticket-worker/fixture"
+git("init","-b",branch)
+git("commit","--allow-empty","-m","base")
+baseline=git("rev-parse","HEAD")
+git("commit","--allow-empty","-m","change")
+head=git("rev-parse","HEAD")
+git("bundle","create","source.bundle","refs/heads/"+branch)
+git("init","--bare","remote")
+bundle=pathlib.Path("source.bundle").read_bytes()
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
 request=json.load(sys.stdin)
+dispatch=request["dispatch_id"]
+validation=dict(ticket="fixture",branch=branch,head=head,baseline=baseline,status="checked",
+    evidence="fixture",checks=[dict(name="test",exitCode=0)])
+manifest=json.dumps(dict(repository="owner/repo",base="main",dispatch_id=dispatch,created_at=1,
+    validation=validation,bundle_sha256=digest(bundle))).encode()
+artifact=dict(id=digest(manifest),dispatch_id=dispatch,head=head)
+root=pathlib.Path("artifacts")/artifact["id"]
+root.mkdir(parents=True)
+(root/"manifest.json").write_bytes(manifest)
+(root/"checked.bundle").write_bytes(bundle)
+for name in ["response","open"]:
+    path=pathlib.Path(name)
+    path.write_text(path.read_text().replace("abc",head))
 with open(os.environ["PIPELINE_EXECUTION_RESULT"],"w") as file:
     json.dump(dict(version="1", dispatch_id=request["dispatch_id"], cleanup="complete",
-        outcome=dict(reported=dict(type="completed", data=dict(head="abc")))), file)
+        outcome=dict(reported=dict(type="completed", data=validation)),artifact=artifact), file)
 "#,
             ),
             (
@@ -39,6 +67,7 @@ with open(os.environ["PIPELINE_EXECUTION_RESULT"],"w") as file:
                 r#"#!/bin/sh
 case "$*" in
   "api --paginate -X GET repos/owner/repo/pulls -f state=all -f head=owner:ticket-worker/fixture -f base=main") cat response ;;
+  "pr create "*) test -e allow || exit 1; cp open response ;;
   *) exit 1 ;;
 esac
 "#,
@@ -48,6 +77,7 @@ esac
             fs::write(&path, script).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        fs::write(dir.join("open"), json!([open]).to_string()).unwrap();
         fs::write(dir.join("response"), response.to_string()).unwrap();
         let run = |args: &[&str]| {
             let out = Command::new(env!("CARGO_BIN_EXE_pipeline-daemon"))
@@ -57,6 +87,14 @@ esac
                     "PATH",
                     format!("{}:{}", dir.display(), env::var("PATH").unwrap()),
                 )
+                .env("TICKET_WORKER_STATE", dir)
+                .env("GIT_CONFIG_COUNT", "1")
+                .env(
+                    "GIT_CONFIG_KEY_0",
+                    format!("url.{}.insteadOf", dir.join("remote").display()),
+                )
+                .env("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+                .env("GIT_ALLOW_PROTOCOL", "file")
                 .env("PIPELINE_DAEMON_STATE", dir.join("queue"))
                 .env("LINEAR_TICKET_WORKER", dir.join("worker"))
                 .env("PIPELINE_TEXT_SOURCE_DIR", dir)
@@ -67,10 +105,52 @@ esac
             assert!(out.status.success(), "{out:?}");
             out.stdout
         };
-        run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
+        run(&[
+            "submit",
+            "owner/repo",
+            "main",
+            "fixture",
+            "--source",
+            "text",
+        ]);
         run(&["run", "--once"]);
         let status: serde_json::Value = serde_json::from_slice(&run(&["status", "1"])).unwrap();
         assert_eq!(status[0]["state"], expected, "{status}");
         assert_eq!(status[0]["pull_number"], json!(number));
+        let output = &status[0]["outputs"][0];
+        assert_eq!(output["pending"], expected == "blocked");
+        if publish == "1" && response == json!([]) {
+            let artifact = &output["artifact"];
+            let head = artifact["head"].as_str().unwrap();
+            let pushed =
+                fs::read_to_string(dir.join("remote/refs/heads/ticket-worker/fixture")).unwrap();
+            assert_eq!(pushed.trim(), head);
+            for name in ["worker", "fixture.md", "source.bundle"] {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+            fs::remove_dir_all(dir.join(".git")).unwrap();
+            fs::write(dir.join("allow"), "").unwrap();
+            let retry = || {
+                run(&["requeue", "1"]);
+                run(&["run", "--once"]);
+                serde_json::from_slice::<serde_json::Value>(&run(&["status", "1"])).unwrap()
+            };
+            let bundle = dir
+                .join("artifacts")
+                .join(artifact["id"].as_str().unwrap())
+                .join("checked.bundle");
+            let original = fs::read(&bundle).unwrap();
+            fs::write(&bundle, "corrupt").unwrap();
+            assert_eq!(retry()[0]["state"], "blocked");
+            assert_eq!(fs::read_to_string(dir.join("response")).unwrap(), "[]");
+            fs::write(&bundle, original).unwrap();
+            let resumed = retry();
+            assert_eq!(resumed[0]["state"], "awaiting_review", "{resumed}");
+            let saved = &resumed[0]["outputs"][0];
+            assert_eq!(saved["artifact"], *artifact);
+            assert_eq!(saved["pending"], false);
+            assert_eq!(saved["receipt"]["head"], head);
+            assert_eq!(saved["receipt"]["number"], 7);
+        }
     }
 }

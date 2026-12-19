@@ -61,7 +61,7 @@ fn worker_binary() -> PathBuf {
 fn dispatch(
     queue: &Queue,
     worker: &Path,
-    job: &Job,
+    job: &mut Job,
     publish: bool,
     trace: &mut Trace,
 ) -> (State, String) {
@@ -78,7 +78,6 @@ fn dispatch(
     remove_env.extend_from_slice(work_source::SOURCE_ENV);
     let client = execution_client::Supervisor {
         worker,
-        publish,
         remove_env: &remove_env,
     };
     let mut hints = Trace::default();
@@ -101,7 +100,24 @@ fn dispatch(
     );
     trace.merge_output(hints);
     match response {
-        Ok(response) => result::resolve(response, trace),
+        Ok(response) => {
+            let artifact = response.report.artifact.clone();
+            let verdict = result::resolve(response, trace);
+            if verdict.0 != State::Done {
+                return verdict;
+            }
+            trace.start(Stage::Verification);
+            let Some(artifact) = artifact.filter(|a| a.dispatch_id == request.dispatch_id.as_str()) else {
+                return (State::Blocked, "Missing or stale verified artifact".into());
+            };
+            let saved = artifact_store::Store::from_env().load(&artifact)
+                .and_then(|m| publisher::validate(&m, &job.repository, &job.base, &job.ticket))
+                .and_then(|()| queue.save_output(job, artifact, publish));
+            match saved {
+                Ok(()) => verdict,
+                Err(error) => (State::Blocked, format!("Artifact handoff failed: {error}")),
+            }
+        }
         Err(error) => (State::Blocked, error),
     }
 }
@@ -223,7 +239,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
             }
             last_review = Some(Instant::now());
         }
-        if let Some(job) = queue.claim()? {
+        if let Some(mut job) = queue.claim()? {
             let structured = env::var("PIPELINE_LOG_FORMAT").as_deref() == Ok("json");
             if structured {
                 eprintln!("{}", serde_json::json!({
@@ -233,13 +249,17 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
                 eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
             }
             let mut trace = Trace::default();
-            let (state, detail) = dispatch(queue, &worker, &job, publish, &mut trace);
-            let (state, detail, pull_number) = if state == State::Done {
+            let (state, detail) = if job.outputs.last().is_some_and(|o| o.pending) {
+                (State::Done, "Resuming verified output".into())
+            } else {
+                dispatch(queue, &worker, &mut job, publish, &mut trace)
+            };
+            let (state, detail, pull_number, receipt) = if state == State::Done {
                 publication::reconcile(&job, publish, detail, &mut trace)
             } else {
-                (state, detail, None)
+                (state, detail, None, None)
             };
-            let detail = queue.record_attempt(job.id, state, detail, pull_number, trace)?;
+            let detail = queue.record_attempt(job.id, state, detail, pull_number, receipt, trace)?;
             if structured {
                 eprintln!("{}", serde_json::json!({
                     "event":"attempt_finished", "job":job.id, "attempt":job.attempts,

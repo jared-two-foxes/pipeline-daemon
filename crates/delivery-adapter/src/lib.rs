@@ -7,7 +7,7 @@ use pipeline_core::{
     input::{read_input_request, NeedsInput},
     process::run,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{fs, path::Path, process::Command};
 use workload_protocol::{Outcome, Workload, Workspace};
 
@@ -130,16 +130,7 @@ fn finish_skill(checkout: &Path, outcome: Result<()>) -> Result<()> {
     outcome
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct Checked {
-    pub ticket: String,
-    pub branch: String,
-    pub baseline: String,
-    pub head: String,
-    pub status: String,
-    pub evidence: String,
-    pub checks: serde_json::Value,
-}
+pub use artifact_protocol::ValidationEvidence as Checked;
 
 /// Delivery-specific inputs projected from the supervisor's job snapshot.
 pub struct DeliveryJob {

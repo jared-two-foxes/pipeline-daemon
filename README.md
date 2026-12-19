@@ -268,7 +268,7 @@ The default job directory is `.ticket-worker/OWNER/REPO/REFERENCE/`. It contains
 
 Repeat the same command to resume from persisted Scaffold state or to reuse a current passing result. Stop and inspect a blocked run before changing scope or baseline. If cleanup cannot confirm the container has stopped, it keeps the lock and any recorded `cid`. Before removing the lock, verify in Docker that no worker is still using the checkout. If the container ID is unavailable, inspect containers for the job directory bind mount. A failed invocation may retain an older bundle for inspection. The supervisor checks the worker report and Git bundle before exporting `result.json`. See the [execution result contract](docs/architecture/execution-result.md).
 
-Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. A remote branch at another commit blocks publication.
+Use `--publish` to exercise draft PR creation. A retry reuses an existing PR for the same branch, base, and commit. The publisher only advances an existing branch by fast-forward.
 
 ### Recover from an invalid Scaffold design reference
 
@@ -347,8 +347,14 @@ Give the service account exclusive write access to both state directories
 and use a persistent local filesystem that supports file locking and atomic
 rename. The queue stores jobs in `queue.json` and allows one unfinished job per
 repository and ticket. The Rust supervisor owns checkout reuse, container
-timeouts, cleanup, and result verification. A queue job requires a confirmed completion report, matching successful exit and acknowledged decisions. Upgrade the daemon, supervisor and worker image together. Custom workers must support the `dispatch` command, read the versioned request on stdin and return its dispatch ID in the result. Older workers will block the job. Daemon dispatch publishes a draft PR for each
-successful ticket run, using `--publish`. Set `PIPELINE_PUBLISH=0` to turn this off.
+timeouts, cleanup, and result verification. A queue job requires a confirmed completion report, matching successful exit and acknowledged decisions. Upgrade the daemon, supervisor and worker image together. Custom workers must support the `dispatch` command, read the versioned request on stdin and return its dispatch ID in the result. Older workers will block the job. Successful dispatches must also return a [verified artifact](docs/architecture/verified-artifacts.md).
+The daemon saves its reference before asking the publisher to create a draft PR.
+Set `PIPELINE_PUBLISH=0` to disable publication for new outputs.
+If publication blocks, inspect `pipeline-daemon status JOB_ID`, resolve the
+GitHub or storage issue and run `pipeline-daemon requeue JOB_ID`. A pending
+output resumes publication without running the worker again. Preserve both the
+queue and `$TICKET_WORKER_STATE/artifacts` across restarts. Artifacts include
+repository history and are retained until manually removed.
 Publishing needs host Git push access and `gh` write access to the repository.
 
 When the model needs a human decision, a structured question and exit status 75
