@@ -25,27 +25,33 @@ struct Attempt<'a> {
     cleanup: &'a mut Cleanup,
     release: &'a mut Option<Release>,
 }
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
+impl Attempt<'_> {
+    /// Stop compute before inspecting the bundle. If release fails, leave the
+    /// lock on disk and prevent Drop from treating a consumed runtime as clean.
+    fn release_runtime(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
         let Some(workspace) = self.workspace.take() else {
             return;
         };
         *self.cleanup = Cleanup::Failed;
         *self.release = Some(Release::RuntimeUnconfirmed);
-        if let Err(error) = workspace.verify_owner() {
-            eprintln!(
-                "Cannot verify ownership of {}: {error:#}",
-                workspace.lock().display()
-            );
+        if let Err(error) = workspace.verify_owner().and_then(|()| runtime.release()) {
+            eprintln!("Retaining {}: {error:#}", workspace.lock().display());
             return;
         }
-        if let Some(runtime) = self.runtime.take() {
-            if let Err(error) = runtime.release() {
-                eprintln!("Retaining {}: {error:#}", workspace.lock().display());
-                return;
-            }
-        }
         *self.release = Some(Release::WorkspaceRetained);
+        self.workspace = Some(workspace);
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.release_runtime();
+        let Some(workspace) = self.workspace.take() else {
+            return;
+        };
         match workspace.release() {
             Ok(()) => {
                 *self.cleanup = Cleanup::Complete;
@@ -178,6 +184,7 @@ pub fn execute(
         .as_mut()
         .unwrap()
         .run(options, postgres, &payload)?;
+    attempt.release_runtime();
     let worker = ExecutionResult::<Checked>::read(&report_path)
         .context("Missing or invalid worker execution result")?;
     ensure!(
@@ -276,4 +283,28 @@ pub(crate) fn standalone_requirements(
         );
     }
     work_source::capture(source, ticket)
+}
+
+#[test]
+fn runtime_release_preserves_exclusive_checkout_until_handoff() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let acquire = || Lease::acquire(root.path(), "owner/repo", "SA-1", &"d".repeat(32));
+    let workspace = acquire()?;
+    let cid = workspace.lock().join("cid");
+    fs::write(&cid, "fixture")?;
+    let mut cleanup = Cleanup::Pending;
+    let mut release = None;
+    let mut attempt = Attempt {
+        runtime: Some(Runtime::new(workspace.lock())),
+        workspace: Some(workspace),
+        cleanup: &mut cleanup,
+        release: &mut release,
+    };
+    attempt.release_runtime();
+    assert!(!cid.exists());
+    assert!(acquire().is_err());
+    drop(attempt);
+    assert_eq!(cleanup, Cleanup::Complete);
+    assert_eq!(release, Some(Release::Released));
+    acquire()?.release()
 }
