@@ -16,10 +16,7 @@ use pipeline_core::{
 use std::{
     collections::HashMap,
     env,
-    io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -58,38 +55,6 @@ fn worker_binary() -> PathBuf {
     PathBuf::from("linear-ticket-worker")
 }
 
-// Forward both pipes concurrently, including binary or oversized output.
-// Limit inspection to complete lines large enough for an escaped input request.
-fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl FnMut(&str)) {
-    let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    const LIMIT: usize = 64 * 1024;
-    loop {
-        let bytes = match reader.fill_buf() {
-            Ok([]) => break,
-            Ok(bytes) => bytes,
-            // Shutdown stops new dispatches but the current worker still needs its pipe.
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        let _ = writer.write_all(bytes);
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            line.extend_from_slice(&part[..part.len().min(LIMIT - line.len())]);
-            if part.ends_with(b"\n") {
-                if line.len() < LIMIT {
-                    inspect(String::from_utf8_lossy(&line).trim_end());
-                }
-                line.clear();
-            }
-        }
-        let count = bytes.len();
-        reader.consume(count);
-    }
-    if !line.is_empty() && line.len() < LIMIT {
-        inspect(&String::from_utf8_lossy(&line));
-    }
-}
-
 /// Only the private supervisor result can authorize completion or a pause.
 fn dispatch(
     queue: &Queue,
@@ -99,86 +64,36 @@ fn dispatch(
     trace: &mut Trace,
 ) -> (State, String) {
     trace.start(Stage::Startup);
-    // Run the worker in a separate process group so a terminal signal reaches the daemon
-    // without interrupting the worker's container cleanup.
-    let mut command = Command::new(worker);
-    let Ok((dispatch_id, nonce, bytes)) = request::prepare(job) else {
+    let Ok((request, nonce)) = request::prepare(job) else {
         return (State::Blocked, "Could not prepare execution request".into());
     };
-    command.arg("dispatch");
-    if publish {
-        command.arg("--publish");
-    }
-    command
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let Ok(directory) = tempfile::tempdir() else {
-        return (
-            State::Blocked,
-            "Cannot allocate execution result directory".into(),
-        );
+    let client = execution_client::Supervisor {
+        worker,
+        publish,
+        remove_env: &[ANSWER_ENV, REVIEW_ENV],
     };
-    let result_path = directory.path().join("result.json");
-    command.env(execution_protocol::RESULT_ENV, &result_path);
-    command.env_remove(ANSWER_ENV).env_remove(REVIEW_ENV);
-    let mut pending = job.pending_ids();
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
-    };
-    let mut stdin = child.stdin.take().expect("piped request");
-    let sender = thread::spawn(move || std::io::Write::write_all(&mut stdin, &bytes));
-    let stderr = child.stderr.take().expect("stderr is piped");
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let output = thread::spawn(move || {
-        let mut hints = Trace::default();
-        forward(stdout, std::io::stdout(), |line| hints.hint(line));
-        hints
-    });
-    let mut events = execution_protocol::event::EventReader::new(&dispatch_id);
-    let receipts = execution_protocol::receipt::Receipts {
-        dispatch_id: &dispatch_id,
-        nonce: &nonce,
-    };
-    forward(stderr, std::io::stderr(), |line| {
-        if line.starts_with(execution_protocol::receipt::PREFIX) {
-            let Some(id) = receipts.verify(line, &pending) else {
-                return;
-            };
-            match queue.acknowledge(job.id, job.attempts, &[id]) {
-                Ok(()) => pending.retain(|value| *value != id),
-                Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),
+    let mut hints = Trace::default();
+    let response = client.dispatch(
+        &request,
+        &nonce,
+        job.pending_ids(),
+        |line| hints.hint(line),
+        |message| match message {
+            execution_client::Message::Event(event) => trace.observe(event),
+            execution_client::Message::Diagnostic(line) => trace.hint(line),
+        },
+        |id| match queue.acknowledge(job.id, job.attempts, &[id]) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Saving decision acknowledgement failed: {error}");
+                false
             }
-        } else if line.starts_with(execution_protocol::event::PREFIX) {
-            if let Some(observation) = events.accept(line) {
-                trace.observe(observation);
-            }
-        } else {
-            trace.hint(line);
-        }
-    });
-    let status = child.wait();
-    if !matches!(sender.join(), Ok(Ok(()))) {
-        let _ = output.join();
-        return (
-            State::Blocked,
-            "Execution request pipe closed before dispatch finished".into(),
-        );
-    }
-    if let Ok(hints) = output.join() {
-        trace.merge_output(hints);
-    }
-    match status {
-        Ok(status) => result::resolve(
-            &result_path,
-            &dispatch_id,
-            status.code(),
-            pending.is_empty(),
-            trace,
-        ),
-        Err(error) => (State::Blocked, format!("Waiting for worker: {error}")),
+        },
+    );
+    trace.merge_output(hints);
+    match response {
+        Ok(response) => result::resolve(response, trace),
+        Err(error) => (State::Blocked, error),
     }
 }
 
@@ -473,30 +388,4 @@ fn main() {
         eprintln!("Error: {error:?}");
         std::process::exit(1);
     }
-}
-
-#[test]
-fn forwarding_preserves_partial_input_requests_across_interrupts() {
-    use std::io::{self, ErrorKind, Read};
-
-    struct InterruptedReader(u8);
-    impl Read for InterruptedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0 += 1;
-            match self.0 {
-                1 => (&b"needs-in"[..]).read(buf),
-                2 | 3 => Err(ErrorKind::Interrupted.into()),
-                4 => (&b"put: \"Which tenant?\"\nfinished\n"[..]).read(buf),
-                _ => Ok(0),
-            }
-        }
-    }
-
-    let mut output = Vec::new();
-    let mut lines = Vec::new();
-    forward(InterruptedReader(0), &mut output, |line| {
-        lines.push(line.to_owned())
-    });
-    assert_eq!(output, b"needs-input: \"Which tenant?\"\nfinished\n");
-    assert_eq!(lines, ["needs-input: \"Which tenant?\"", "finished"]);
 }

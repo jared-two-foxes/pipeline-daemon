@@ -1,0 +1,10 @@
+[package]
+name = "execution-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+execution-protocol = { path = "../execution-protocol" }
+serde = "1"
+tempfile = "3"

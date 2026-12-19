@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+execution-client = { path = "../execution-client" }
 execution-protocol = { path = "../execution-protocol" }
 anyhow = "1"
 dotenvy = "0.15.7"

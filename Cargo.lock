@@ -159,6 +159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "execution-client"
+version = "0.1.0"
+dependencies = [
+ "execution-protocol",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
 name = "execution-host"
 version = "0.1.0"
 dependencies = [
@@ -596,6 +605,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dotenvy",
+ "execution-client",
  "execution-protocol",
  "libc",
  "pipeline-core",
