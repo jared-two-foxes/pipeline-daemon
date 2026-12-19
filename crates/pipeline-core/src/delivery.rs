@@ -23,26 +23,7 @@ pub struct DeliveryInput {
 impl DeliveryInput {
     pub fn validate(&self, repository: &str) -> Result<()> {
         crate::validate::validate_inputs(repository, &self.source, &self.ticket)?;
-        let dispatch = &self.decisions;
-        let token = |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
-        ensure!(
-            if dispatch.pending.is_empty() {
-                dispatch.nonce.is_empty()
-            } else {
-                token(&dispatch.nonce) && self.answer.is_none()
-            },
-            "Invalid decision dispatch"
-        );
-        let mut ids = std::collections::HashSet::new();
-        for decision in &dispatch.pending {
-            ensure!(
-                decision.id > 0
-                    && ids.insert(decision.id)
-                    && token(&decision.reference)
-                    && !decision.answer.trim().is_empty(),
-                "Invalid pending decision"
-            );
-        }
+        self.decisions.validate(self.answer.is_some())?;
         Ok(())
     }
 }

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/environment-manager",
+    "crates/queue-store",
+    "crates/continuation",
     "crates/workspace-manager",
     "crates/runtime-manager",
     "crates/execution-store",

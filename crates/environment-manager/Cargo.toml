@@ -1,0 +1,13 @@
+[package]
+name = "environment-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+pipeline-core = { path = "../pipeline-core" }
+runtime-manager = { path = "../runtime-manager" }
+tempfile = "3"
+serde_json = "1"

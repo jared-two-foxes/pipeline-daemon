@@ -16,13 +16,8 @@ pub(crate) fn execute(
 ) -> Result<()> {
     let pipeline_core::delivery::Workload::DeliveryPipeline(mut delivery) = request.workload;
     delivery.input.validate(&request.workspace.repository)?;
-    let crate::request::Environment { tools, migrations } = request.environment;
-    if !tools.is_empty() {
-        tools.validate()?;
-    }
-    if let Some(spec) = &migrations {
-        spec.validate()?;
-    }
+    let environment = request.environment;
+    environment.validate()?;
     for model in [
         Some(&delivery.design_model),
         Some(&delivery.implementation_model),
@@ -83,14 +78,13 @@ pub(crate) fn execute(
         checkout: &checkout,
     };
     let outcome = execution_host::execute(adapter, workspace, |workspace| {
-        let checkout = workspace.checkout;
-        let installations = crate::tools::provision(tools, checkout)
-            .context("Worker tool provisioning failed before workload")?;
-        emit(Observation::Checkpoint(Checkpoint::ToolsReady));
-        if let Some(spec) = migrations {
-            crate::migrations::provision(checkout, &spec)?;
-            emit(Observation::Checkpoint(Checkpoint::DatabaseReady));
-        }
+        let installations = environment.provision(workspace.checkout, |step| {
+            let checkpoint = match step {
+                environment_manager::Ready::Tools => Checkpoint::ToolsReady,
+                environment_manager::Ready::Database => Checkpoint::DatabaseReady,
+            };
+            emit(Observation::Checkpoint(checkpoint));
+        })?;
         report.incident = Some(Incident::Invocation);
         report.outcome = ExecutionOutcome::Unknown;
         Ok(installations)

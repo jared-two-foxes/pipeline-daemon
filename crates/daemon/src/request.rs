@@ -2,7 +2,7 @@
 use anyhow::Result;
 use execution_protocol::{ExecutionPolicy, ExecutionRequest, Version, WorkspaceSpec};
 use pipeline_core::{
-    decisions::{token, Dispatch},
+    decisions::token,
     delivery::{self, DeliveryInput, Workload},
     feedback::render,
     queue::Job,
@@ -15,20 +15,13 @@ pub fn prepare(
     job: &Job,
     requirements: pipeline_core::source::Requirements,
 ) -> Result<(Request<'_>, String)> {
-    let pending = job.pending()?;
-    let nonce = if pending.is_empty() {
-        String::new()
-    } else {
-        token()?
-    };
+    let decisions = job.decisions.dispatch()?;
+    let nonce = decisions.nonce.clone();
     let input = DeliveryInput {
         requirements,
         source: job.source.clone(),
         ticket: job.ticket.clone(),
-        decisions: Dispatch {
-            nonce: nonce.clone(),
-            pending,
-        },
+        decisions,
         answer: None,
         feedback: (!job.feedback.is_empty()).then(|| render(&job.feedback)),
     };

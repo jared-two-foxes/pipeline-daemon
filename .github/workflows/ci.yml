@@ -30,10 +30,14 @@ jobs:
         run: |
           runtime=$(cargo tree --locked -p runtime-manager --edges normal,build --prefix none)
           workspace=$(cargo tree --locked -p workspace-manager --edges normal,build --prefix none)
+          leaf=$(cargo tree --locked -p continuation -p queue-store --edges normal,build --prefix none)
+          environment=$(cargo tree --locked -p environment-manager --edges normal,build --prefix none)
           coordinator=$(cargo tree --locked -p pipeline-daemon -p execution-host -p delivery-adapter --edges normal,build --prefix none)
           if grep -Eq '^(pipeline-|workspace-manager |execution-|delivery-adapter |linear-ticket-worker )' <<< "$runtime" ||
              grep -Eq '^(runtime-manager |execution-|delivery-adapter |linear-ticket-worker |pipeline-daemon |publisher )' <<< "$workspace" ||
-             grep -Eq '^(runtime-manager|workspace-manager) ' <<< "$coordinator"; then
+             grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |environment-manager |runtime-manager |workspace-manager |publisher )' <<< "$leaf" ||
+             grep -Eq '^(pipeline-daemon |execution-host |linear-ticket-worker |delivery-adapter |publisher )' <<< "$environment" ||
+             grep -Eq '^(environment-manager|runtime-manager|workspace-manager) ' <<< "$coordinator"; then
             echo "Only the worker supervisor composes the workspace and runtime managers"
             exit 1
           fi

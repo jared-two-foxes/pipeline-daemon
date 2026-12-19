@@ -44,7 +44,7 @@ The current adapter produces completion, a question or an invocation error. The 
 | Current location | Proposed split |
 |---|---|
 | [Supervisor](../../crates/worker/src/supervisor.rs) | The supervisor coordinates workspace and runtime leases, verifies bundle identity and hands off to the artifact store. |
-| [Service runtime](../../crates/runtime-manager/src/postgres.rs) and [migrations](../../crates/worker/src/migrations.rs) | Runtime Manager owns disposable PostgreSQL and readiness. The worker runs authorized migrations. |
+| [Service runtime](../../crates/runtime-manager/src/postgres.rs) and [migrations](../../crates/environment-manager/src/migrations.rs) | Runtime Manager owns disposable PostgreSQL and readiness. The worker runs authorized migrations. |
 | [Delivery adapter](../../crates/delivery-adapter/src/lib.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
 
 ## Internal boundaries
