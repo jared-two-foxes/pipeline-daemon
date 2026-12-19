@@ -439,9 +439,12 @@ inspect the daemon terminal or service journal for the original output.
 Keep those streams private. They can contain sensitive data, as can the
 decision history and input questions.
 
-After a ticket run succeeds, the daemon looks for a pull request from
-`ticket-worker/<ticket>` into the base branch. If one exists, the job waits in
-`awaiting_review` and finishes when the PR is merged or closed without merge.
+After a ticket run succeeds, the daemon uses [publication target discovery](docs/architecture/publication-target.md)
+to find a unique PR from `ticket-worker/<ticket>` into the base branch in the
+same repository. Open PRs enter `awaiting_review`. Closed or merged PRs finish
+the job immediately. When publication is requested, a missing PR, ambiguous
+history or failed lookup blocks the job. Inspect GitHub before requeueing.
+With `PIPELINE_PUBLISH=0`, discovery remains optional.
 The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
 default) using the host's `gh` login.
 

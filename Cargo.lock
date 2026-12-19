@@ -492,6 +492,7 @@ dependencies = [
  "execution-protocol",
  "getrandom 0.4.3",
  "pipeline-core",
+ "publication-target",
  "serde",
  "serde_json",
  "tempfile",
@@ -619,6 +620,7 @@ dependencies = [
  "libc",
  "notification-delivery",
  "pipeline-core",
+ "publication-target",
  "review-policy",
  "serde",
  "serde_json",
@@ -642,6 +644,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "publication-target"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

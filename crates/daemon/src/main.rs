@@ -4,6 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 mod env_file;
 mod github;
 mod slack;
+mod publication;
 mod request;
 mod result;
 
@@ -108,12 +109,6 @@ fn publish_enabled() -> Result<bool> {
         },
         Err(error) => Err(error).context("Reading PIPELINE_PUBLISH"),
     }
-}
-
-/// The pull request for a ticket job's branch, if one exists.
-fn pull_request_for(job: &Job) -> Result<Option<u64>> {
-    let branch = format!("ticket-worker/{}", job.ticket.to_ascii_lowercase());
-    github::find_pull_request(&job.repository, &job.base, &branch)
 }
 
 /// Checks each awaiting-review job once. A merged or closed pull request finishes its job.
@@ -230,20 +225,13 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
                 eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
             }
             let mut trace = Trace::default();
-            let (mut state, mut detail) = dispatch(queue, &worker, &job, publish, &mut trace);
-            let mut pull_number = None;
-            if state == State::Done {
-                match pull_request_for(&job) {
-                    Ok(Some(number)) => {
-                        state = State::AwaitingReview;
-                        detail = format!("PR #{number} open");
-                        pull_number = Some(number);
-                    }
-                    Ok(None) => {}
-                    Err(error) => eprintln!("Job {}: looking up the pull request failed: {error:#}", job.id),
-                }
-            }
-            detail = queue.record_attempt(job.id, state, detail, pull_number, trace)?;
+            let (state, detail) = dispatch(queue, &worker, &job, publish, &mut trace);
+            let (state, detail, pull_number) = if state == State::Done {
+                publication::reconcile(&job, publish, detail, &mut trace)
+            } else {
+                (state, detail, None)
+            };
+            let detail = queue.record_attempt(job.id, state, detail, pull_number, trace)?;
             if structured {
                 eprintln!("{}", serde_json::json!({
                     "event":"attempt_finished", "job":job.id, "attempt":job.attempts,

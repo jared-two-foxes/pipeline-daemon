@@ -33,6 +33,11 @@ jobs:
             echo "Notification delivery must remain independent of queue, workload and HTTP adapters"
             exit 1
           fi
+          target=$(cargo tree --locked -p publication-target --edges normal,build --prefix none)
+          if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol |review-policy |notification-delivery )' <<< "$target"; then
+            echo "Publication discovery must remain independent of daemon and worker code"
+            exit 1
+          fi
           policy=$(cargo tree --locked -p review-policy --edges normal,build --prefix none)
           if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$policy"; then
             echo "Review policy must remain independent of queue and execution code"

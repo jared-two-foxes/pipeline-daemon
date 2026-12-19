@@ -9,6 +9,7 @@ members = [
     "crates/pipeline-core",
     "crates/worker",
     "crates/notification-delivery",
+    "crates/publication-target",
     "crates/review-policy",
     "crates/daemon",
     "crates/api",
