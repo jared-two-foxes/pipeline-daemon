@@ -77,6 +77,8 @@ pub struct ExecutionResult<T> {
     pub artifact: Option<artifact_protocol::ArtifactRef>,
     pub incident: Option<Incident>,
     pub cleanup: Cleanup,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub release: Option<lifecycle::Release>,
 }
 
 impl<T> Default for ExecutionResult<T> {
@@ -87,6 +89,7 @@ impl<T> Default for ExecutionResult<T> {
             artifact: None,
             outcome: ExecutionOutcome::NotStarted,
             incident: Some(Incident::Preparation),
+            release: None,
             cleanup: Cleanup::Pending,
         }
     }

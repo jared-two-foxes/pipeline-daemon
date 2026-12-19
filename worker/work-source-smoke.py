@@ -44,7 +44,7 @@ def exercise(root):
                        cwd=repo, check=True)
         baseline = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
         (work / "job.json").write_text(json.dumps(dict(
-            repository="owner/repo", base="main", branch="ticket-worker/fixture",
+            workspace_id=call("/1")["workspace_id"], repository="owner/repo", base="main", branch="ticket-worker/fixture",
             ticket="fixture", baseline=baseline, requirements=document.read_text())))
         runner = root / "timeout"
         runner.write_text("""#!/usr/bin/env python3
@@ -76,6 +76,9 @@ sys.exit(75)
                 env=daemon_env, cwd=root, timeout=15))
             assert record["status"]["state"] == "awaiting_input"
             assert len(record["attempts"]) == attempt + 1
+            assert record["request"]["workspace_id"] == status["workspace_id"]
+            assert record["attempts"][-1]["release"] == "released"
+            assert not (work.parent / "fixture.lock").exists()
             assert "Private UTC fixtures" not in json.dumps(record)
             assert "Use one tenant" not in json.dumps(record)
             if attempt == 0:

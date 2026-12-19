@@ -6,7 +6,7 @@ use execution_protocol::event::{EventWriter, Producer};
 use execution_protocol::{ExecutionOutcome, ExecutionResult, Incident};
 use pipeline_core::diagnostics::{Checkpoint, Observation};
 use pipeline_core::input::NeedsInput;
-use std::{fs, path::Path};
+use std::path::Path;
 use workload_protocol::{Outcome, Workspace};
 
 pub(crate) fn execute(
@@ -37,13 +37,14 @@ pub(crate) fn execute(
         );
     }
     let checkout = work.join("repo");
-    let job: Job = serde_json::from_slice(&fs::read(work.join("job.json"))?)?;
+    let job = Job::read(work)?.context("Missing workspace snapshot")?;
     ensure!(
         capture(git(&checkout).args(["branch", "--show-current"]))? == job.branch,
         "Checkout is on a different branch"
     );
     ensure!(
-        job.repository == request.workspace.repository
+        job.workspace_id == request.workspace.id
+            && job.repository == request.workspace.repository
             && job.base == request.workspace.base
             && job.ticket == delivery.input.ticket
             && job.baseline == delivery.baseline
@@ -109,7 +110,7 @@ pub(crate) fn execute(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{env, os::unix::fs::PermissionsExt, process::Command};
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
     #[test]
     fn composed_worker_pauses_then_exports_verified_bundle() -> Result<()> {

@@ -116,6 +116,7 @@ impl Lease {
             started_at: now()?,
             finished_at: None,
             cleanup_failed: false,
+            release: None,
             outcome: Running,
         });
         self.persist()
@@ -125,6 +126,7 @@ impl Lease {
         id: &DispatchId,
         outcome: ExecutionState,
         cleanup_failed: bool,
+        release: Option<Release>,
     ) -> Result<()> {
         use ExecutionState::*;
         let attempt = self
@@ -146,6 +148,7 @@ impl Lease {
         attempt.finished_at = Some(now()?);
         attempt.outcome = outcome;
         attempt.cleanup_failed = cleanup_failed;
+        attempt.release = release;
         self.persist()
     }
     pub fn cancel(&mut self) -> Result<()> {

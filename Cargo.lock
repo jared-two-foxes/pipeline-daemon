@@ -535,15 +535,16 @@ dependencies = [
  "delivery-adapter",
  "execution-host",
  "execution-protocol",
- "getrandom 0.4.3",
  "pipeline-core",
  "publication-target",
  "publisher",
+ "runtime-manager",
  "serde",
  "serde_json",
  "tempfile",
  "work-source",
  "workload-protocol",
+ "workspace-manager",
 ]
 
 [[package]]
@@ -749,6 +750,16 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "runtime-manager"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1275,6 +1286,17 @@ dependencies = [
 [[package]]
 name = "workload-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "workspace-manager"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pipeline-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "writeable"

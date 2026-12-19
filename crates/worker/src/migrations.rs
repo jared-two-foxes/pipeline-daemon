@@ -44,7 +44,7 @@ pub(crate) fn provision(checkout: &Path, spec: &Migrations) -> Result<()> {
     let url =
         std::env::var("DATABASE_URL").context("PostgreSQL migration requires managed database")?;
     ensure!(
-        crate::service_runtime::managed_url(&url),
+        runtime_manager::managed_url(&url),
         "PostgreSQL migration requires managed database"
     );
     // Keep project dotenv files and provider credentials out of the CLI process.

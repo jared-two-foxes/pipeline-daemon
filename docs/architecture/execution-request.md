@@ -2,7 +2,7 @@
 
 [Execution Service](execution-service.md) · [Execution result](execution-result.md) · [Rust contract](../../crates/execution-protocol/src/request.rs)
 
-The daemon and supervisor each send one JSON document through stdin and close the pipe. Both use the same envelope. The supervisor resolves workspace and environment requirements before building the container payload. The public submit CLI and HTTP API keep their existing inputs.
+The daemon and supervisor each send one JSON document through stdin and close the pipe. Both use the same envelope. The supervisor resolves workspace and environment requirements before building the container payload. The public submit CLI and HTTP API keep their existing inputs. The queue supplies a stable optional `workspace.id` for [checkout reuse](workspace-runtime.md).
 
 ```mermaid
 sequenceDiagram
