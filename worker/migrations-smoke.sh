@@ -23,9 +23,12 @@ SQL
 export DATABASE_URL="postgresql://pipeline_worker:$password@postgres:5432/ordna_test"
 git init -q -b fixture "$work/repo"
 git -C "$work/repo" -c user.name=Test -c user.email=test@example.org -c commit.gpgsign=false commit --allow-empty -qm fixture
-echo '{"repository":"test/example","base":"main","ticket":"TEST-1","branch":"fixture","baseline":"unused"}' > "$work/job.json"
-# Force a controlled stop on the first staged read after entering planning.
-mkdir "$work/operator-answer.md"
+baseline=$(git -C "$work/repo" rev-parse HEAD)
+cat > "$work/job.json" <<EOF
+{"repository":"test/example","base":"main","ticket":"TEST-1","branch":"fixture","baseline":"$baseline"}
+EOF
+# Stop at the first feature lookup before launching the agent.
+echo 'throw new Error("smoke stop")' > "$work/stop.mjs"
 dir="$work/repo/migrations"
 mkdir "$dir"
 if [ -n "${2:-}" ]; then
@@ -35,16 +38,30 @@ else
 fi
 run_worker() {
     spec=$(printf '{"provider":"sqlx","directory":"migrations","timeout_seconds":%s}' "$1")
-    if docker run --rm \
+    if docker run -i --rm \
         -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/job/repo \
-        --network "$network" -e DATABASE_URL -v "$work:/job:ro" "$image" worker design implementation '{}' "$spec" >"$work/log" 2>&1; then
+        --network "$network" -e DATABASE_URL -v "$work:/job" \
+        -v "$work/stop.mjs:/opt/delivery/verification.mjs:ro" "$image" invoke >"$work/log" 2>&1 <<EOF
+{
+    "version":"1","dispatch_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "workspace":{"repository":"test/example","base":"main"},
+    "environment":{"tools":{},"migrations":$spec},
+    "policy":{"timeout_seconds":3600},
+    "workload":{"delivery_pipeline":{
+        "input":{"source":"linear","ticket":"TEST-1","decisions":{"pending":[],"nonce":""}},
+        "design_model":"design","implementation_model":"implementation",
+        "branch":"fixture","baseline":"$baseline"
+    }}
+}
+EOF
+    then
         exit 1
     fi
     cat "$work/log"
 }
 run_worker 120
-grep -q 'pipeline-checkpoint database ready' "$work/log"
-grep -q 'pipeline-stage "planning"' "$work/log"
+grep -q '^pipeline-event .*"observation":{"checkpoint":"database_ready"}' "$work/log"
+grep -q '^pipeline-event .*"observation":{"stage":"planning"}' "$work/log"
 docker exec "$db" psql -X -v ON_ERROR_STOP=1 -U postgres -d ordna_test -c 'SELECT count(*) FROM tenants; SELECT count(*) FROM _sqlx_migrations WHERE success;'
 echo 'SELECT * FROM nonexistent_relation;' > "$dir/99999999999999_failure.sql"
 run_worker 120

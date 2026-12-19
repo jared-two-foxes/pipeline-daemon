@@ -138,6 +138,7 @@ fn dispatch(
         forward(stdout, std::io::stdout(), |line| hints.hint(line));
         hints
     });
+    let mut events = execution_protocol::event::EventReader::new(&dispatch_id);
     forward(stderr, std::io::stderr(), |line| {
         if let Some(ack) = line.strip_prefix(ACK_PREFIX) {
             let Some((proof, value)) = ack.split_once(' ') else {
@@ -151,8 +152,12 @@ fn dispatch(
                 Ok(()) => pending.retain(|value| *value != id),
                 Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),
             }
+        } else if line.starts_with(execution_protocol::event::PREFIX) {
+            if let Some(observation) = events.accept(line) {
+                trace.observe(observation);
+            }
         } else {
-            trace.observe(line);
+            trace.hint(line);
         }
     });
     let status = child.wait();

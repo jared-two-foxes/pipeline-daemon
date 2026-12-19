@@ -2,6 +2,7 @@
 use execution_protocol::{
     Cleanup, ExecutionOutcome, ExecutionResult, Incident, Outcome, RESULT_ENV, WORKER_FILE,
 };
+use pipeline_core::diagnostics::{Checkpoint, Observation, Stage};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
@@ -64,6 +65,24 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let report = ExecutionResult::<serde_json::Value>::read(&result).unwrap();
+        let mut reader =
+            execution_protocol::event::EventReader::new(report.dispatch_id.as_ref().unwrap());
+        let events: Vec<Observation> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| reader.accept(line))
+            .collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    Observation::Stage(Stage::Checkout),
+                    Observation::Checkpoint(Checkpoint::CheckoutPrepared),
+                    Observation::Stage(Stage::Provisioning),
+                    ..
+                ]
+            ),
+            "{events:?}"
+        );
         let wire = fs::read_to_string(dir.join("request.json")).unwrap();
         assert!(!wire.contains("provider-secret"));
         assert!(!wire.contains("publish"));
