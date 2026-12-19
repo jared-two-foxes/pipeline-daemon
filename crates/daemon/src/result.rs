@@ -1,10 +1,11 @@
 //! Convert the supervisor verdict to queue policy without storing raw workload data.
-use execution_protocol::{Cleanup, ExecutionOutcome, ExecutionResult, Outcome};
+use execution_protocol::{Cleanup, DispatchId, ExecutionOutcome, ExecutionResult, Outcome};
 use pipeline_core::{diagnostics::Trace, input::NEEDS_INPUT_EXIT, queue::State};
 use std::path::Path;
 
 pub fn resolve(
     path: &Path,
+    dispatch_id: &DispatchId,
     code: Option<i32>,
     acknowledged: bool,
     trace: &mut Trace,
@@ -15,6 +16,9 @@ pub fn resolve(
             "Missing or invalid supervisor result".into(),
         );
     };
+    if report.dispatch_id.as_ref() != Some(dispatch_id) {
+        return (State::Blocked, "Mismatched execution result".into());
+    }
     let cleanup = match report.cleanup {
         Cleanup::Pending => return (State::Blocked, "Supervisor cleanup unconfirmed".into()),
         Cleanup::Failed => "; cleanup failed, inspect retained resources",
@@ -55,17 +59,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report");
         let mut trace = Trace::default();
-        assert_eq!(resolve(&path, Some(0), true, &mut trace).0, State::Blocked);
+        let id: DispatchId = "b".repeat(32).try_into().unwrap();
+        assert_eq!(
+            resolve(&path, &id, Some(0), true, &mut trace).0,
+            State::Blocked
+        );
         let mut result = ExecutionResult {
+            dispatch_id: Some(id.clone()),
             outcome: ExecutionOutcome::Reported(Outcome::Completed("verified")),
             cleanup: Cleanup::Failed,
             incident: None,
             ..Default::default()
         };
         result.write(&path).unwrap();
-        assert_eq!(resolve(&path, Some(1), true, &mut trace).0, State::Blocked);
-        assert_eq!(resolve(&path, Some(0), false, &mut trace).0, State::Blocked);
-        let (state, detail) = resolve(&path, Some(0), true, &mut trace);
+        let stale: DispatchId = "f".repeat(32).try_into().unwrap();
+        assert_eq!(
+            resolve(&path, &stale, Some(0), true, &mut trace).0,
+            State::Blocked
+        );
+        assert_eq!(
+            resolve(&path, &id, Some(1), true, &mut trace).0,
+            State::Blocked
+        );
+        assert_eq!(
+            resolve(&path, &id, Some(0), false, &mut trace).0,
+            State::Blocked
+        );
+        let (state, detail) = resolve(&path, &id, Some(0), true, &mut trace);
         assert_eq!(state, State::Done);
         assert_eq!(
             trace.finish(1, state, &detail, 1).cleanup_failed,
@@ -73,7 +93,7 @@ mod tests {
         );
         result.incident = Some(Incident::Publication);
         result.write(&path).unwrap();
-        let (state, detail) = resolve(&path, Some(0), true, &mut Trace::default());
+        let (state, detail) = resolve(&path, &id, Some(0), true, &mut Trace::default());
         assert_eq!(state, State::Blocked);
         assert!(detail.starts_with("Publication failure"));
         assert!(detail.contains("cleanup failed"));

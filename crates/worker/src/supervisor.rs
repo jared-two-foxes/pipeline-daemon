@@ -4,9 +4,9 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use pipeline_core::{
-    input::{clear_input_request, NeedsInput, ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
+    input::{clear_input_request, NeedsInput, NEEDS_INPUT_EXIT},
     process::run,
-    validate::{validate_base, validate_inputs},
+    delivery::Workload, validate::validate_base,
 };
 use execution_protocol::{Cleanup, ExecutionOutcome, ExecutionResult, Incident, Outcome, WORKER_FILE};
 use serde::Deserialize;
@@ -109,44 +109,21 @@ fn worker_removed(cid: &Path) -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
 }
 
-/// Writes `text` to `path`, or removes a file left by an earlier attempt when there is none.
-fn stage(path: &Path, text: Option<&str>) -> Result<()> {
-    match text {
-        Some(text) => fs::write(path, text).with_context(|| format!("Writing {}", path.display())),
-        None => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).with_context(|| format!("Removing {}", path.display())),
-        },
-    }
-}
-
-/// The unit of work a supervisor run is for.
-pub struct Unit<'a> {
-    pub repository: &'a str,
-    pub base: &'a str,
-    pub source: &'a str,
-    pub ticket: &'a str,
-    pub config: Option<pipeline_core::config::Config>,
-    pub decisions: bool,
-}
-
 pub fn execute(
-    unit: Unit<'_>,
+    request: crate::request::Submitted,
     design_model: &str,
     implementation_model: &str,
-    review_model: Option<&str>,
+    review_model: Option<String>,
     publish: bool,
     report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
-    report.cleanup = Cleanup::Complete;
-    let Unit { repository, base, source, ticket, config, decisions } = unit;
-    let payload = if decisions {
-        let input: pipeline_core::decisions::Dispatch = serde_json::from_reader(std::io::stdin().lock())?;
-        ensure!(!input.pending.is_empty() && input.nonce.len() == 32, "Missing decision payload");
-        Some(serde_json::to_vec(&input)?)
-    } else { None };
-    validate_inputs(repository, source, ticket)?;
+    let Workload::DeliveryPipeline(input) = request.workload;
+    let repository = request.workspace.repository.as_str();
+    let base = request.workspace.base.as_str();
+    let source = input.source.as_str();
+    let ticket = input.ticket.as_str();
+    let config = request.environment;
+    input.validate(repository)?;
     validate_base(base)?;
     let work_source = pipeline_core::source::lookup(source)?;
     ensure!(!design_model.trim().is_empty(), "Provide a Pi model");
@@ -158,13 +135,7 @@ pub fn execute(
     }
     // Read before any lock or checkout exists, so a missing document fails fast.
     let requirements = work_source.requirements(ticket)?;
-    let seconds: u32 = env::var("TICKET_WORKER_TIMEOUT")
-        .unwrap_or_else(|_| "3600".into())
-        .parse()?;
-    ensure!(
-        (1..=86400).contains(&seconds),
-        "Timeout must be 1–86400 seconds"
-    );
+    let seconds = request.policy.timeout_seconds;
     let identity =
         capture(Command::new("id").arg("-u"))? + ":" + &capture(Command::new("id").arg("-g"))?;
     let image = env::var("TICKET_WORKER_IMAGE").unwrap_or_else(|_| "linear-ticket-worker".into());
@@ -201,44 +172,34 @@ pub fn execute(
         ticket: ticket.into(),
         branch,
         baseline: String::new(),
-        requirements: requirements.clone(),
+        requirements,
         config,
     };
     pipeline_core::diagnostics::Stage::Checkout.report();
     prepare(&work, &remote, &mut job)?;
     eprintln!("pipeline-checkpoint checkout prepared");
     pipeline_core::diagnostics::Stage::Provisioning.report();
-    let mut service_spec = service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
+    let mut service_spec =
+        service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let report_path = work.join(WORKER_FILE);
-    stage(&report_path, None)?;
     let result = work.join("result.json");
-    if result.symlink_metadata().is_ok() {
-        fs::remove_file(&result)?;
-    }
-    stage(&work.join("requirements.md"), requirements.as_deref())?;
-    // Stage this attempt's operator answer, or drop one left by an earlier attempt.
-    let answer_file = work.join("operator-answer.md");
-    match env::var(ANSWER_ENV) {
-        Ok(answer) => fs::write(&answer_file, answer)?,
-        Err(_) => match fs::remove_file(&answer_file) {
+    // Clear previous outcomes and any sensitive files left by pre-protocol workers.
+    for name in [
+        WORKER_FILE,
+        "result.json",
+        "operator-answer.md",
+        "review-feedback.md",
+        "requirements.md",
+    ] {
+        match fs::remove_file(work.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Removing stale operator answer"),
-        },
+            Err(error) => return Err(error).context("Removing stale worker file"),
+        }
     }
     clear_input_request(&work.join("repo"))?;
-    // Stage pending review feedback. A revision first brings the checkout up to the PR branch.
-    let review_file = work.join("review-feedback.md");
-    match env::var(REVIEW_ENV) {
-        Ok(feedback) => {
-            fs::write(&review_file, feedback)?;
-            sync_pull_request_branch(&work.join("repo"), &job.branch)?;
-        }
-        Err(_) => match fs::remove_file(&review_file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Removing stale review feedback"),
-        },
+    if input.feedback.is_some() {
+        sync_pull_request_branch(&work.join("repo"), &job.branch)?;
     }
     let cid = lock_path.join("cid");
     let mut command = Command::new("timeout");
@@ -281,52 +242,65 @@ pub fn execute(
             command.args(["--env", name]);
         }
     }
-    if let Some(model) = review_model {
-        // Task reviews in the selected delivery pipeline select their starting model via routes.
-        let routes = serde_json::json!([{ "model": model, "minRequirementsBytes": 1 }]);
-        command.args([
-            "--env",
-            &format!("REVIEW_MODEL={model}"),
-            "--env",
-            &format!("REVIEW_MODEL_ROUTES={routes}"),
-        ]);
-    }
-    let migrations = service_spec.postgres.as_mut().and_then(|pg| pg.migrations.take());
+    let migrations = service_spec
+        .postgres
+        .as_mut()
+        .and_then(|pg| pg.migrations.take());
+    let prepared = crate::request::Prepared {
+        version: request.version,
+        dispatch_id: request.dispatch_id,
+        workspace: request.workspace,
+        policy: request.policy,
+        environment: crate::request::Environment {
+            tools: service_spec.tools,
+            migrations,
+        },
+        workload: Workload::DeliveryPipeline(crate::request::Delivery {
+            input,
+            design_model: design_model.into(),
+            implementation_model: implementation_model.into(),
+            review_model,
+            requirements: job.requirements.clone(),
+            baseline: job.baseline.clone(),
+            branch: job.branch.clone(),
+        }),
+    };
+    let payload = prepared.encode()?;
     lock.prepare_service(service_spec.postgres)?;
     lock.configure_worker(&mut command);
-    if decisions {
-        command.arg("--interactive").stdin(std::process::Stdio::piped());
-    }
+    command
+        .arg("--interactive")
+        .stdin(std::process::Stdio::piped());
     command.args([
         "--mount",
         &format!("type=bind,src={},dst=/job", work.display()),
         &image,
-        if decisions { "worker-decisions" } else { "worker" },
-        design_model,
-        implementation_model,
+        "invoke",
     ]);
-    // Older worker images reject the extra argument instead of silently skipping provisioning.
-    if !service_spec.tools.is_empty() || migrations.is_some() {
-        command.arg(serde_json::to_string(&service_spec.tools)?);
-    }
-    if let Some(spec) = migrations {
-        command.arg(serde_json::to_string(&spec)?);
-    }
     let mut child = command.spawn().context("Starting docker")?;
     lock.worker_may_be_running = true;
     report.outcome = ExecutionOutcome::Unknown;
     report.incident = Some(Incident::Transport);
-    let sent = payload.map(|bytes| {
-        use std::io::Write;
-        child.stdin.take().expect("piped decision input").write_all(&bytes)
-    });
+    use std::io::Write;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped request")
+        .write_all(&payload);
     let status = child.wait().context("Waiting for docker")?;
     lock.worker_exited(status);
     let worker = ExecutionResult::<Checked>::read(&report_path)
         .context("Missing or invalid worker execution result")?;
-    ensure!(worker.cleanup == Cleanup::Pending, "Worker cannot certify host cleanup");
+    ensure!(
+        worker.cleanup == Cleanup::Pending,
+        "Worker cannot certify host cleanup"
+    );
+    ensure!(
+        worker.dispatch_id == report.dispatch_id,
+        "Worker reported a different dispatch"
+    );
     report.outcome = worker.outcome;
-    sent.transpose().context("Sending operator decisions")?;
+    sent.context("Sending execution request")?;
     if let Some(incident) = worker.incident {
         report.incident = Some(incident);
         bail!("Worker {incident:?} failure ({status})");
@@ -340,7 +314,9 @@ pub fn execute(
             report.incident = None;
             return Err(NeedsInput(question.clone()).into());
         }
-        Outcome::Failed { .. } | Outcome::Blocked { .. } | Outcome::Cancelled if status.code() == Some(1) => {
+        Outcome::Failed { .. } | Outcome::Blocked { .. } | Outcome::Cancelled
+            if status.code() == Some(1) =>
+        {
             report.incident = None;
             bail!("Workload stopped ({status})");
         }
@@ -349,7 +325,7 @@ pub fn execute(
     report.incident = Some(Incident::Verification);
     pipeline_core::diagnostics::Stage::Verification.report();
     ensure!(
-        checked.ticket == ticket
+        checked.ticket == job.ticket
             && checked.branch == job.branch
             && checked.baseline == job.baseline
             && matches!(checked.status.as_str(), "checked" | "verified")
@@ -361,7 +337,14 @@ pub fn execute(
     // Preserve the standalone checked-result file as a projection of the report.
     let mut export = tempfile::NamedTempFile::new_in(&work)?;
     serde_json::to_writer_pretty(&mut export, checked)?;
-    check_bundle(&bundle, &job, checked, &remote, publish, &mut report.incident)?;
+    check_bundle(
+        &bundle,
+        &job,
+        checked,
+        &remote,
+        publish,
+        &mut report.incident,
+    )?;
     report.incident = Some(Incident::Transport);
     export.persist(&result)?;
     report.incident = None;

@@ -1,14 +1,15 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
 use anyhow::{bail, ensure, Context, Result};
-mod result;
 mod env_file;
 mod github;
 mod notify;
+mod request;
+mod result;
 
 use pipeline_core::{
     diagnostics::{Stage, Trace},
-    decisions::{token, Dispatch, ACK_PREFIX},
+    decisions::ACK_PREFIX,
     input::{ANSWER_ENV, REVIEW_ENV},
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
@@ -91,55 +92,45 @@ fn forward(reader: impl std::io::Read, mut writer: impl Write, mut inspect: impl
 }
 
 /// Only the private supervisor result can authorize completion or a pause.
-fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut Trace) -> (State, String) {
+fn dispatch(
+    queue: &Queue,
+    worker: &Path,
+    job: &Job,
+    publish: bool,
+    trace: &mut Trace,
+) -> (State, String) {
     trace.start(Stage::Startup);
     // Run the worker in a separate process group so a terminal signal reaches the daemon
     // without interrupting the worker's container cleanup.
     let mut command = Command::new(worker);
-    command.args(["run", &job.repository, &job.base, &job.ticket, "--source", &job.source]);
-    if let Some(config) = &job.config {
-        // Pass the validated snapshot. A worker predating this flag must fail closed.
-        let Ok(json) = serde_json::to_string(config) else {
-            return (State::Blocked, "Could not encode worker config".into());
-        };
-        command.args(["--config-json", &json]);
-    }
+    let Ok((dispatch_id, nonce, bytes)) = request::prepare(job) else {
+        return (State::Blocked, "Could not prepare execution request".into());
+    };
+    command.arg("dispatch");
     if publish {
         command.arg("--publish");
     }
     command
         .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let Ok(directory) = tempfile::tempdir() else {
-        return (State::Blocked, "Cannot allocate execution result directory".into());
+        return (
+            State::Blocked,
+            "Cannot allocate execution result directory".into(),
+        );
     };
     let result_path = directory.path().join("result.json");
     command.env(execution_protocol::RESULT_ENV, &result_path);
-    command.env_remove(ANSWER_ENV);
-    let mut input = None;
+    command.env_remove(ANSWER_ENV).env_remove(REVIEW_ENV);
     let mut pending = job.pending_ids();
-    let mut nonce = String::new();
-    if !pending.is_empty() {
-        let (Ok(secret), Ok(payload)) = (token(), job.pending()) else {
-            return (State::Blocked, "Could not prepare operator decisions".into());
-        };
-        nonce = secret;
-        input = Some(Dispatch { nonce: nonce.clone(), pending: payload });
-        command.arg("--decisions").stdin(Stdio::piped());
-    }
-    if !job.feedback.is_empty() {
-        command.env(REVIEW_ENV, render(&job.feedback));
-    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return (State::Blocked, format!("Starting worker: {error}")),
     };
-    let sender = input.map(|payload| {
-        let stdin = child.stdin.take().expect("piped decision input");
-        thread::spawn(move || serde_json::to_writer(stdin, &payload))
-    });
+    let mut stdin = child.stdin.take().expect("piped request");
+    let sender = thread::spawn(move || std::io::Write::write_all(&mut stdin, &bytes));
     let stderr = child.stderr.take().expect("stderr is piped");
     let stdout = child.stdout.take().expect("stdout is piped");
     let output = thread::spawn(move || {
@@ -149,9 +140,13 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
     });
     forward(stderr, std::io::stderr(), |line| {
         if let Some(ack) = line.strip_prefix(ACK_PREFIX) {
-            let Some((proof, value)) = ack.split_once(' ') else { return };
+            let Some((proof, value)) = ack.split_once(' ') else {
+                return;
+            };
             let Ok(id) = value.parse::<u64>() else { return };
-            if nonce.is_empty() || proof != nonce || !pending.contains(&id) { return; }
+            if nonce.is_empty() || proof != nonce || !pending.contains(&id) {
+                return;
+            }
             match queue.acknowledge(job.id, job.attempts, &[id]) {
                 Ok(()) => pending.retain(|value| *value != id),
                 Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),
@@ -161,14 +156,24 @@ fn dispatch(queue: &Queue, worker: &Path, job: &Job, publish: bool, trace: &mut 
         }
     });
     let status = child.wait();
-    if sender.is_some_and(|writer| !matches!(writer.join(), Ok(Ok(())))) {
-        eprintln!("Decision delivery pipe closed before dispatch finished");
+    if !matches!(sender.join(), Ok(Ok(()))) {
+        let _ = output.join();
+        return (
+            State::Blocked,
+            "Execution request pipe closed before dispatch finished".into(),
+        );
     }
     if let Ok(hints) = output.join() {
         trace.merge_output(hints);
     }
     match status {
-        Ok(status) => result::resolve(&result_path, status.code(), pending.is_empty(), trace),
+        Ok(status) => result::resolve(
+            &result_path,
+            &dispatch_id,
+            status.code(),
+            pending.is_empty(),
+            trace,
+        ),
         Err(error) => (State::Blocked, format!("Waiting for worker: {error}")),
     }
 }

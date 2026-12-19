@@ -40,7 +40,13 @@ fn retries_use_the_validated_snapshot_after_the_file_is_gone() {
     let worker = dir.join("worker");
     fs::write(
         &worker,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> calls\nexit 1\n",
+        r#"#!/usr/bin/env python3
+import sys,json
+assert sys.argv[1:] == ["dispatch"]
+with open("calls","a") as output:
+    print(json.dumps(json.load(sys.stdin)),file=output)
+sys.exit(1)
+"#,
     )
     .unwrap();
     fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -54,12 +60,15 @@ fn retries_use_the_validated_snapshot_after_the_file_is_gone() {
     }
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
     assert!(!calls.contains("tools.yml"));
-    let snapshots: Vec<_> = calls
+    let requests: Vec<serde_json::Value> = calls
         .lines()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .filter(|pair| pair[0] == "--config-json")
-        .map(|pair| serde_json::from_str::<serde_json::Value>(pair[1]).unwrap())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0]["dispatch_id"], requests[1]["dispatch_id"]);
+    let snapshots: Vec<_> = requests
+        .iter()
+        .map(|request| request["environment"].clone())
         .collect();
     let expected =
         serde_json::json!({"version":1,"tools":{"node":{"version":"22","install":"npm-ci"}}});

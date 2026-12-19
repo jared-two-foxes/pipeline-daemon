@@ -1,7 +1,7 @@
 //! A closed set of development tools, resolved by the supervisor and checked in the worker.
 use crate::{capture, git, rust_tools};
 use anyhow::{ensure, Context, Result};
-pub(crate) use pipeline_core::config::Tools;
+use pipeline_core::config::Tools;
 use pipeline_core::config::{Bazel, Install, Node, NodeVersion};
 use pipeline_core::process::run;
 use std::{env, path::Path, process::Command};

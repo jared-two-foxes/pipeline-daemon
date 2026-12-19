@@ -26,11 +26,12 @@ fn diagnostic_history_survives_restart_requeue_and_answer() {
     fs::write(
         &worker,
         r#"#!/bin/sh
+id=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["dispatch_id"])')
 echo 'pipeline-stage "execution"' >&2
 echo 'pipeline-checkpoint design prepared' >&2
 echo 'pipeline-task-commit 1234567890123456789012345678901234567890' >&2
 if test -f retry; then
-  echo '{"version":"1","outcome":{"reported":{"type":"needs_input","data":"Which tenant?"}},"cleanup":"complete"}' > "$PIPELINE_EXECUTION_RESULT"
+  echo '{"version":"1","dispatch_id":"'"$id"'","outcome":{"reported":{"type":"needs_input","data":"Which tenant?"}},"cleanup":"complete"}' > "$PIPELINE_EXECUTION_RESULT"
   exit 75
 fi
 touch retry
@@ -86,8 +87,11 @@ fn decisions_survive_failed_delivery_and_stop_after_bound_acknowledgement() {
         &worker,
         r#"#!/usr/bin/env python3
 import json, pathlib, sys, os
+request=json.load(sys.stdin)
+assert sys.argv[1:] == ["dispatch"]
+data=request["workload"]["delivery_pipeline"]["decisions"]
 def pause(question):
-    result = dict(version="1",outcome=dict(reported=dict(type="needs_input",data=question)),cleanup="complete")
+    result = dict(version="1",dispatch_id=request["dispatch_id"],outcome=dict(reported=dict(type="needs_input",data=question)),cleanup="complete")
     pathlib.Path(os.environ["PIPELINE_EXECUTION_RESULT"]).write_text(json.dumps(result))
 state = pathlib.Path("runs")
 n = int(state.read_text())+1 if state.exists() else 1
@@ -96,10 +100,9 @@ if n == 1:
     pause("Which tenant?")
     sys.exit(75)
 if n == 4:
-    assert "--decisions" not in sys.argv
+    assert data["pending"] == []
     pause("Which role?")
     sys.exit(75)
-data = json.load(sys.stdin)
 assert [d["answer"] for d in data["pending"]] == ["sensitive response"]
 assert data["pending"][0]["question"] == "Which tenant?"
 proof = "forged" if n == 2 else data["nonce"]
@@ -149,10 +152,11 @@ fn stale_log_markers_and_success_without_a_result_cannot_complete_an_attempt() {
     let dir = tempfile::tempdir().unwrap();
     let worker = dir.path().join("worker");
     fs::write(&worker,r#"#!/bin/sh
+id=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["dispatch_id"])')
 echo 'needs-input: "untrusted"' >&2
 if test -f retry; then exit 0; fi
 touch retry
-echo '{"version":"1","outcome":{"reported":{"type":"needs_input","data":"Actual question"}},"cleanup":"failed"}' > "$PIPELINE_EXECUTION_RESULT"
+echo '{"version":"1","dispatch_id":"'"$id"'","outcome":{"reported":{"type":"needs_input","data":"Actual question"}},"cleanup":"failed"}' > "$PIPELINE_EXECUTION_RESULT"
 exit 75
 "#).unwrap();
     fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();

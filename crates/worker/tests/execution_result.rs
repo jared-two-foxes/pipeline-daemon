@@ -43,13 +43,17 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
     .unwrap();
     let run = |script: &str, code: i32| {
         let runner = dir.join("timeout");
-        fs::write(&runner, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        fs::write(
+            &runner,
+            format!("#!/bin/sh\nset -eu\ncat > request.json\n{script}\n"),
+        )
+        .unwrap();
         fs::set_permissions(runner, fs::Permissions::from_mode(0o755)).unwrap();
         let result = dir.join("supervisor.json");
         let output = Command::new(env!("CARGO_BIN_EXE_linear-ticket-worker"))
             .args(["run", "owner/repo", "main", "SA-1", "test"])
             .env("TICKET_WORKER_STATE", dir)
-            .env("LINEAR_API_KEY", "test")
+            .env("LINEAR_API_KEY", "provider-secret")
             .env(
                 "PATH",
                 format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
@@ -59,8 +63,87 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
-        ExecutionResult::<serde_json::Value>::read(&result).unwrap()
+        let report = ExecutionResult::<serde_json::Value>::read(&result).unwrap();
+        let wire = fs::read_to_string(dir.join("request.json")).unwrap();
+        assert!(!wire.contains("provider-secret"));
+        assert!(!wire.contains("publish"));
+        let request: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            request["dispatch_id"],
+            serde_json::to_value(&report.dispatch_id).unwrap()
+        );
+        assert_eq!(
+            request["workload"]["delivery_pipeline"]["baseline"],
+            baseline
+        );
+        report
     };
+    // The actual daemon-facing command must accept a request larger than an
+    // argument or pipe buffer, strip host-only settings, and bind the response.
+    let id = "f".repeat(32);
+    let incoming = serde_json::json!({
+        "version":"1","dispatch_id":id,
+        "workspace":{"repository":"owner/repo","base":"main"},
+        "environment":null,"policy":{"timeout_seconds":60},
+        "workload":{"delivery_pipeline":{"source":"linear","ticket":"SA-1",
+            "decisions":{"nonce":"b".repeat(32),"pending":(1..=18).map(|n|serde_json::json!({
+                "id":n,"reference":format!("{n:032x}"),"answer":"x".repeat(8192)
+            })).collect::<Vec<_>>()}}}
+    });
+    let runner = dir.join("timeout");
+    fs::write(
+        &runner,
+        r#"#!/usr/bin/env python3
+import json,sys
+assert sys.argv[-1]=="invoke"
+assert "--publish" not in sys.argv
+assert "x"*100 not in str(sys.argv)
+request=json.load(sys.stdin)
+assert request["policy"]["timeout_seconds"]==60
+assert "publish" not in request
+assert "provider-secret" not in str(request)
+payload=request["workload"]["delivery_pipeline"]
+assert payload["implementation_model"]=="fixture"
+assert len(payload["input"]["decisions"]["pending"])==18
+assert payload["input"]["feedback"] is None
+assert payload["input"]["answer"] is None
+result=dict(version="1",dispatch_id=request["dispatch_id"],cleanup="pending",
+    outcome=dict(reported=dict(type="needs_input",data="Question")))
+json.dump(result,open("owner/repo/SA-1/execution.json","w"))
+sys.exit(75)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    let input = dir.join("submission");
+    fs::write(&input, serde_json::to_vec(&incoming).unwrap()).unwrap();
+    let result = dir.join("dispatch-result");
+    let output = Command::new(env!("CARGO_BIN_EXE_linear-ticket-worker"))
+        .args(["dispatch", "--publish"])
+        .env("IMPLEMENTATION_MODEL", "fixture")
+        .env("TICKET_WORKER_STATE", dir)
+        .env("LINEAR_API_KEY", "provider-secret")
+        .env(pipeline_core::input::REVIEW_ENV, "stale feedback")
+        .env(pipeline_core::input::ANSWER_ENV, "stale answer")
+        .env(
+            "PATH",
+            format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .env(RESULT_ENV, &result)
+        .current_dir(dir)
+        .stdin(fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    let pause = ExecutionResult::<()>::read(&result).unwrap();
+    assert_eq!(serde_json::to_value(pause.dispatch_id).unwrap(), id);
+    assert_eq!(
+        pause.outcome,
+        ExecutionOutcome::Reported(Outcome::NeedsInput("Question".into()))
+    );
+    assert!(!work.join("operator-answer.md").exists());
+    assert!(!work.join("review-feedback.md").exists());
+
     let question = ExecutionResult::<()> {
         outcome: ExecutionOutcome::Reported(Outcome::NeedsInput("Which tenant?".into())),
         incident: None,
@@ -92,7 +175,10 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
         ..Default::default()
     };
     completed.write(&dir.join("fixture")).unwrap();
-    let success = "cp fixture owner/repo/SA-1/execution.json";
+    let success = r#"python3 -c 'import json
+result=json.load(open("fixture"))
+result["dispatch_id"]=json.load(open("request.json"))["dispatch_id"]
+json.dump(result,open("owner/repo/SA-1/execution.json","w"))'"#;
     let invalid = run(success, 1);
     assert_eq!(invalid.incident, Some(Incident::Verification));
     assert!(!work.join("result.json").exists());
@@ -113,7 +199,7 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
     );
     question.write(&dir.join("fixture")).unwrap();
     let pause = run(
-        "cp fixture owner/repo/SA-1/execution.json\ntouch owner/repo/SA-1.lock/retained\nexit 75",
+        &format!("{success}\ntouch owner/repo/SA-1.lock/retained\nexit 75"),
         75,
     );
     assert_eq!(pause.incident, None);

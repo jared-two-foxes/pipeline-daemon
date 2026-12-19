@@ -37,16 +37,6 @@ fn read_feature(checkout: &Path, ticket: &str) -> Result<Option<Feature>> {
     Ok(serde_json::from_str(&summary)?)
 }
 
-/// Text the supervisor staged for this attempt, such as an operator answer or review feedback.
-fn staged(work: &Path, name: &str) -> Result<Option<String>> {
-    let path = work.join(name);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
-    }
-}
-
 /// Extra instructions for the skill prompt. Operator and reviewer text is data, not instructions.
 fn notes(answer: Option<&str>, review: Option<&str>, requirements: Option<&str>) -> String {
     let mut notes = String::new();
@@ -164,7 +154,9 @@ pub struct DeliveryJob {
 pub struct DeliveryPipeline<'a> {
     pub design_model: &'a str,
     pub implementation_model: &'a str,
-    pub dispatch: pipeline_core::decisions::Dispatch,
+    pub input: pipeline_core::delivery::DeliveryInput,
+    pub requirements: Option<String>,
+    pub review_model: Option<String>,
     pub job: DeliveryJob,
 }
 
@@ -188,11 +180,18 @@ impl DeliveryPipeline<'_> {
         let Self {
             design_model,
             implementation_model,
-            dispatch,
+            input,
+            requirements,
+            review_model,
             job,
         } = self;
         let Workspace { checkout, work } = workspace;
-        let mut decisions = Decisions(dispatch);
+        let mut decisions = Decisions(input.decisions);
+        if let Some(model) = review_model {
+            let routes = serde_json::json!([{"model":model,"minRequirementsBytes":1}]);
+            std::env::set_var("REVIEW_MODEL", model);
+            std::env::set_var("REVIEW_MODEL_ROUTES", routes.to_string());
+        }
         let agent = tempfile::tempdir()?;
         run(Command::new("cp")
             .args(["-R", "/opt/pi-agent/."])
@@ -200,9 +199,8 @@ impl DeliveryPipeline<'_> {
         std::env::set_var("PI_CODING_AGENT_DIR", agent.path());
 
         pipeline_core::diagnostics::Stage::Planning.report();
-        let answer = staged(work, "operator-answer.md")?;
-        let review = staged(work, "review-feedback.md")?;
-        let requirements = staged(work, "requirements.md")?;
+        let answer = input.answer;
+        let review = input.feedback;
         let notes = notes(
             answer.as_deref(),
             review.as_deref(),
@@ -361,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_requirements_are_passed_as_data() {
+    fn requirements_are_passed_as_data() {
         let text = notes(None, None, Some("Add a cache."));
         assert!(text.contains("<requirements>\nAdd a cache.\n</requirements>"));
         assert!(notes(None, None, None).is_empty());
