@@ -5,7 +5,7 @@ pub mod feedback;
 pub mod input;
 pub mod process;
 pub mod queue;
-pub mod source;
+pub use work_source_protocol as source;
 pub mod validate;
 pub mod diagnostics;
 pub mod decisions;

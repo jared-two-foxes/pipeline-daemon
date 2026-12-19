@@ -3,6 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 mod env_file;
 mod github;
+mod intake;
 mod slack;
 mod publication;
 mod request;
@@ -64,14 +65,21 @@ fn dispatch(
     publish: bool,
     trace: &mut Trace,
 ) -> (State, String) {
+    trace.start(Stage::Intake);
+    let requirements = match intake::resolve(queue, job) {
+        Ok(value) => value,
+        Err(error) => return (State::Blocked, format!("Source capture failed: {error}")),
+    };
     trace.start(Stage::Startup);
-    let Ok((request, nonce)) = request::prepare(job) else {
+    let Ok((request, nonce)) = request::prepare(job, requirements) else {
         return (State::Blocked, "Could not prepare execution request".into());
     };
+    let mut remove_env = vec![ANSWER_ENV, REVIEW_ENV];
+    remove_env.extend_from_slice(work_source::SOURCE_ENV);
     let client = execution_client::Supervisor {
         worker,
         publish,
-        remove_env: &[ANSWER_ENV, REVIEW_ENV],
+        remove_env: &remove_env,
     };
     let mut hints = Trace::default();
     let response = client.dispatch(

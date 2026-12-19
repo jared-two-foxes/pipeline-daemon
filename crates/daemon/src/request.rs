@@ -11,7 +11,10 @@ use pipeline_core::{
 type Request<'a> =
     ExecutionRequest<&'a Option<pipeline_core::config::Config>, Workload<DeliveryInput>>;
 
-pub fn prepare(job: &Job) -> Result<(Request<'_>, String)> {
+pub fn prepare(
+    job: &Job,
+    requirements: pipeline_core::source::Requirements,
+) -> Result<(Request<'_>, String)> {
     let pending = job.pending()?;
     let nonce = if pending.is_empty() {
         String::new()
@@ -19,6 +22,7 @@ pub fn prepare(job: &Job) -> Result<(Request<'_>, String)> {
         token()?
     };
     let input = DeliveryInput {
+        requirements,
         source: job.source.clone(),
         ticket: job.ticket.clone(),
         decisions: Dispatch {

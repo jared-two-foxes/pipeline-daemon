@@ -48,7 +48,7 @@ pub(crate) fn execute(
             && job.ticket == delivery.input.ticket
             && job.baseline == delivery.baseline
             && job.branch == delivery.branch
-            && job.requirements == delivery.requirements,
+            && job.requirements.as_ref() == Some(&delivery.input.requirements),
         "Execution request differs from retained workspace"
     );
     let events = EventWriter::new(request.dispatch_id.clone(), Producer::Worker);
@@ -69,7 +69,6 @@ pub(crate) fn execute(
         design_model: &delivery.design_model,
         implementation_model: &delivery.implementation_model,
         input: delivery.input,
-        requirements: delivery.requirements,
         review_model: delivery.review_model,
         job: delivery_adapter::DeliveryJob {
             repository: job.repository,
@@ -191,7 +190,7 @@ esac"#,
             "job.json",
             serde_json::json!({
                 "repository":"owner/repo", "base":"main", "ticket":"SA-1",
-                "branch":"feature", "baseline":baseline
+                "branch":"feature", "baseline":baseline, "requirements":"Build fixtures"
             })
             .to_string(),
         )?;
@@ -202,7 +201,7 @@ esac"#,
                 "workspace":{"repository":"owner/repo","base":"main"},
                 "policy":{"timeout_seconds":3600},"environment":{"tools":{}},
                 "workload":{"delivery_pipeline":{
-                    "input":{"ticket":"SA-1","source":"linear","decisions":decisions},
+                    "input":{"ticket":"SA-1","source":"linear","requirements":"Build fixtures","decisions":decisions},
                     "branch":"feature","baseline":baseline,
                     "design_model":"design","implementation_model":"implementation"
                 }}

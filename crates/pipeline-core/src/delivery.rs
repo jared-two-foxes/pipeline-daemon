@@ -14,6 +14,7 @@ pub enum Workload<T> {
 pub struct DeliveryInput {
     pub source: String,
     pub ticket: String,
+    pub requirements: crate::source::Requirements,
     pub decisions: Dispatch,
     pub answer: Option<String>,
     pub feedback: Option<String>,

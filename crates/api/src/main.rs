@@ -447,6 +447,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn submission_accepts_references_but_cannot_override_host_capture() {
+        let mut body = json!({"repository":"owner/repo","base":"main","ticket":"fixture","source":"text"});
+        assert!(serde_json::from_value::<Submission>(body.clone()).is_ok());
+        for field in ["requirements", "source_path", "source_url", "credentials"] {
+            body[field] = json!("override");
+            assert!(serde_json::from_value::<Submission>(body.clone()).is_err());
+            body.as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
     fn submission_accepts_a_config_object_and_never_a_server_path() {
         let mut body = json!({"repository":"owner/repo","base":"main","ticket":"SA-733"});
         assert!(serde_json::from_value::<Submission>(body.clone()).unwrap().config.is_none());

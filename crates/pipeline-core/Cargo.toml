@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+work-source-protocol = { path = "../work-source-protocol" }
 notification-delivery = { path = "../notification-delivery" }
 anyhow = "1"
 getrandom = "0.4"

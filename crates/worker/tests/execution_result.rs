@@ -37,7 +37,7 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
         work.join("job.json"),
         serde_json::json!({
             "repository":"owner/repo","base":"main","ticket":"SA-1",
-            "branch":"ticket-worker/sa-1","baseline":baseline
+            "branch":"ticket-worker/sa-1","baseline":baseline,"requirements":"Build fixtures"
         })
         .to_string(),
     )
@@ -104,7 +104,7 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
         "version":"1","dispatch_id":id,
         "workspace":{"repository":"owner/repo","base":"main"},
         "environment":null,"policy":{"timeout_seconds":60},
-        "workload":{"delivery_pipeline":{"source":"linear","ticket":"SA-1",
+        "workload":{"delivery_pipeline":{"source":"linear","ticket":"SA-1","requirements":"Build fixtures",
             "decisions":{"nonce":"b".repeat(32),"pending":(1..=18).map(|n|serde_json::json!({
                 "id":n,"reference":format!("{n:032x}"),"answer":"x".repeat(8192)
             })).collect::<Vec<_>>()}}}
@@ -113,9 +113,11 @@ fn supervisor_requires_a_fresh_report_and_preserves_pause_on_cleanup_failure() {
     fs::write(
         &runner,
         r#"#!/usr/bin/env python3
-import json,sys
+import json,sys,os
+assert "LINEAR_API_KEY" not in os.environ
 assert sys.argv[-1]=="invoke"
 assert "--publish" not in sys.argv
+assert "LINEAR_API_KEY" not in sys.argv
 assert "x"*100 not in str(sys.argv)
 request=json.load(sys.stdin)
 assert request["policy"]["timeout_seconds"]==60
@@ -123,6 +125,7 @@ assert "publish" not in request
 assert "provider-secret" not in str(request)
 payload=request["workload"]["delivery_pipeline"]
 assert payload["implementation_model"]=="fixture"
+assert payload["input"]["requirements"]=="Build fixtures"
 assert len(payload["input"]["decisions"]["pending"])==18
 assert payload["input"]["feedback"] is None
 assert payload["input"]["answer"] is None
