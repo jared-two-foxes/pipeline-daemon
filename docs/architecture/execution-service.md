@@ -2,7 +2,7 @@
 
 Exploratory design · [Daemon baseline](daemon-loop.md) · [Observed flows](current/02-flows.md)
 
-**One execution is one attempt to run a workload in a controlled environment.** Its responsibility ends when the outcome is recoverable and its resource obligations are settled. A delivery can span many executions. A single execution may implement many tasks.
+The [implemented lifecycle](durable-execution.md) groups retries and answers under a single execution ID. In the original proposal below, “execution” refers to a single attempt. Its responsibility ends when the outcome is recoverable and its resource obligations are settled. A delivery can span many executions. A single execution may implement many tasks.
 
 Start with a logical module inside the existing host. A network service, separate queue and new database are unnecessary to test this boundary.
 

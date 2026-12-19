@@ -1,0 +1,11 @@
+[package]
+name = "execution-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+execution-protocol = { path = "../execution-protocol" }
+tempfile = "3"

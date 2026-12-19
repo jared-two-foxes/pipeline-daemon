@@ -34,9 +34,9 @@ model session or Scaffold database is required for that retry.
 A failed publication or interrupted running job blocks for inspection.
 Requeue resumes the last pending output, including after a push or PR creation.
 An outstanding publish request stays blocked while publishing is disabled.
-A missing or corrupt snapshot requires restoration from backup. An interruption
-before the queue handoff can leave an unreferenced snapshot and require another
-execution. The queue never selects a snapshot solely by ticket or branch.
+A missing or corrupt snapshot requires restoration from backup. The [execution record](durable-execution.md) lets the daemon replay a confirmed
+completion before the queue handoff. A crash before the service saves that
+verdict can still leave an unreferenced snapshot and require another dispatch. The queue never selects a snapshot solely by ticket or branch.
 
 Keep the host state private and on persistent storage supporting atomic rename.
 Digests detect changes relative to a trusted queue. They do not authenticate a

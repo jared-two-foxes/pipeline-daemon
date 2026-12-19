@@ -206,6 +206,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "execution-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "artifact-protocol",
+ "execution-client",
+ "execution-protocol",
+ "execution-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "execution-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "execution-protocol",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -642,8 +666,8 @@ dependencies = [
  "artifact-protocol",
  "artifact-store",
  "dotenvy",
- "execution-client",
  "execution-protocol",
+ "execution-service",
  "libc",
  "notification-delivery",
  "pipeline-core",

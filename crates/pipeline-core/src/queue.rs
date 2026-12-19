@@ -42,7 +42,15 @@ pub enum JobKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecutionRef {
+    pub id: String,
+    pub publish: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobOutput {
+    #[serde(default)]
+    pub execution_id: Option<String>,
     pub artifact: artifact_protocol::ArtifactRef,
     pub publish: bool,
     pub pending: bool,
@@ -65,6 +73,8 @@ pub struct Job {
     pub config: Option<crate::config::Config>,
     pub state: State,
     pub attempts: u64,
+    #[serde(default)]
+    pub execution: Option<ExecutionRef>,
     #[serde(default)]
     pub outputs: Vec<JobOutput>,
     #[serde(default)]
@@ -206,6 +216,7 @@ pub struct JobStatus {
     pub decision_count: usize,
     pub pending_input: Option<u64>,
     pub pending_decision_ids: Vec<u64>,
+    pub execution: Option<ExecutionRef>,
     pub outputs: Vec<JobOutput>,
     pub last_attempt: Option<Attempt>,
 }
@@ -224,6 +235,7 @@ impl From<&Job> for JobStatus {
             decision_count: job.decisions.len(),
             pending_input: job.requested().map(|d| d.id),
             pending_decision_ids: job.pending_ids(),
+            execution: job.execution.clone(),
             outputs: job.outputs.clone(),
             last_attempt: job.attempt_history.last().cloned(),
             detail: job.detail.clone(),
@@ -444,6 +456,7 @@ impl Queue {
                 config,
                 state: State::Queued,
                 attempts: 0,
+                execution: None,
                 outputs: Vec::new(),
                 attempt_history: Vec::new(),
                 detail: None,
@@ -615,17 +628,38 @@ impl Queue {
         })
     }
 
+    /// Reserve one execution per implementation, spanning retries and answers.
+    pub fn bind_execution(&self, job: &mut Job, id: String, publish: bool) -> Result<()> {
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|j| j.id == job.id).context("Unknown job")?;
+            ensure!(entry.state == State::Running && entry.attempts == job.attempts
+                && entry.execution.is_none() && entry.outputs.len() == job.outputs.len()
+                && !entry.outputs.last().is_some_and(|o| o.pending), "Stale execution binding");
+            entry.execution = Some(ExecutionRef { id: id.clone(), publish });
+            Ok(())
+        })?;
+        job.execution = Some(ExecutionRef { id, publish });
+        Ok(())
+    }
+
     /// Persist the handoff before any remote mutation. Requeues resume this output.
     pub fn save_output(&self, job: &mut Job, artifact: artifact_protocol::ArtifactRef, publish: bool) -> Result<()> {
-        let output = JobOutput { artifact, publish, pending: true, receipt: None };
+        let output = JobOutput {
+            execution_id: job.execution.as_ref().map(|e| e.id.clone()),
+            artifact, publish, pending: true, receipt: None,
+        };
         self.access(true, |jobs| {
             let entry = jobs.jobs.iter_mut().find(|j| j.id == job.id).context("Unknown job")?;
             ensure!(entry.state == State::Running && entry.attempts == job.attempts
                 && entry.pending_ids().is_empty() && !entry.outputs.last().is_some_and(|o| o.pending),
                 "Stale or unacknowledged execution output");
+            ensure!(entry.execution.as_ref().map(|e| &e.id) == output.execution_id.as_ref()
+                && entry.execution.as_ref().is_some_and(|e| e.publish == publish), "Stale execution output");
+            entry.execution = None;
             entry.outputs.push(output.clone());
             Ok(())
         })?;
+        job.execution = None;
         job.outputs.push(output);
         Ok(())
     }
@@ -814,6 +848,7 @@ mod tests {
             config: None,
             state,
             attempts: 1,
+            execution: None,
             outputs: Vec::new(),
             attempt_history: Vec::new(),
             detail: Some("Which branch?".into()),
@@ -1095,6 +1130,7 @@ mod control_surface_tests {
         let artifact = artifact_protocol::ArtifactRef {
             id: "a".repeat(64), dispatch_id: "d".repeat(32), head: "b".repeat(40),
         };
+        queue.bind_execution(&mut first, "e".repeat(32), true).unwrap();
         queue.save_output(&mut first, artifact.clone(), true).unwrap();
         queue.recover_interrupted().unwrap();
         queue.requeue(first.id).unwrap();
