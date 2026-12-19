@@ -10,7 +10,7 @@
 
 See [Production deployment](deploy/README.md) for the Compose stack, HTTPS, WSL setup and recovery.
 
-A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from a pluggable source: Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. A small Node adapter calls delivery-pipeline's existing evidence verifier.
+A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from one of two sources, Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. A small Node adapter calls delivery-pipeline's existing evidence verifier.
 
 ## Try one ticket
 
@@ -502,15 +502,31 @@ endpoint, so they are not included yet.
 
 ### Work sources
 
-Each job names a source. `linear` (the default) takes an issue ID such as `SA-123`,
-and the design skill reads the issue through the Linear integration. `text` takes a
-reference such as `cache-spec` and reads `PIPELINE_TEXT_SOURCE_DIR/cache-spec.md`, a
-regular file of at most 64 KiB. The supervisor passes that text to the worker as
-requirements data. Text references may not look like Linear IDs, because the two
-sources share branch and directory names.
+The [work source and intake flow](docs/architecture/work-source.md) captures the
+problem on the first successful claim. Both the CLI and API submit references.
+The daemon saves the requirements before dispatch. Retries, operator answers
+and review revisions reuse that snapshot even if the original changes.
 
-CLI: `pipeline-daemon submit OWNER/REPO BASE REFERENCE --source text`. The API accepts
-an optional `"source"` field. Jobs saved before sources existed are `linear`.
+- `linear` is the default. The daemon reads the issue title and description
+  with a read-only `LINEAR_API_KEY`. Comments and attachments are excluded.
+- `text` reads `PIPELINE_TEXT_SOURCE_DIR/REFERENCE.md` on the daemon host.
+  Supply a regular UTF-8 file of at most 64 KiB. References such as
+  `cache-spec` must not resemble a Linear ID because both sources share
+  branch and directory names.
+
+```sh
+pipeline-daemon submit OWNER/REPO BASE SA-123
+pipeline-daemon submit OWNER/REPO BASE cache-spec --source text
+```
+
+The API accepts an optional `"source"` field. Configure source access on
+the daemon or standalone worker host. Standalone runs reuse the requirements
+in the retained workspace. Protect the queue and workspaces as sensitive data.
+
+**Upgrade together.** The API, daemon, supervisor and worker image share the
+new snapshot contract. Older jobs capture on the next claim. Legacy checkouts
+without saved requirements need a fresh workspace. See the
+[upgrade steps](docs/architecture/work-source.md#upgrade).
 
 ### Slack notifications
 

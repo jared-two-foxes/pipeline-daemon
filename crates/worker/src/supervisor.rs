@@ -124,21 +124,11 @@ pub fn execute(
     let emit = |observation: Observation| events.emit(observation, std::io::stderr());
     let repository = request.workspace.repository.as_str();
     let base = request.workspace.base.as_str();
-    let source = input.source.as_str();
     let ticket = input.ticket.as_str();
     let config = request.environment;
     input.validate(repository)?;
     validate_base(base)?;
-    let work_source = pipeline_core::source::lookup(source)?;
     ensure!(!design_model.trim().is_empty(), "Provide a Pi model");
-    for name in work_source.required_env() {
-        ensure!(
-            env::var(name).is_ok_and(|key| !key.trim().is_empty()),
-            "Set {name} for the {source} work source"
-        );
-    }
-    // Read before any lock or checkout exists, so a missing document fails fast.
-    let requirements = work_source.requirements(ticket)?;
     let seconds = request.policy.timeout_seconds;
     let identity =
         capture(Command::new("id").arg("-u"))? + ":" + &capture(Command::new("id").arg("-g"))?;
@@ -147,10 +137,7 @@ pub fn execute(
         !image.is_empty() && !image.starts_with('-'),
         "Invalid Docker image"
     );
-    let state = env::var_os("TICKET_WORKER_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ".ticket-worker".into());
-    let parent = state.join(repository);
+    let parent = state_root().join(repository);
     fs::create_dir_all(&parent)?;
     let parent = parent.canonicalize()?;
     let work = parent.join(ticket);
@@ -176,7 +163,7 @@ pub fn execute(
         ticket: ticket.into(),
         branch,
         baseline: String::new(),
-        requirements,
+        requirements: Some(input.requirements.clone()),
         config,
     };
     emit(Observation::Stage(Stage::Checkout));
@@ -235,13 +222,16 @@ pub fn execute(
             "--env",
             "GIT_COMMITTER_EMAIL=ticket-worker@users.noreply.github.com",
         ]);
-    // Forward only the credentials this source needs, plus the model providers.
-    for name in work_source.required_env().iter().copied().chain([
+    for name in work_source::SOURCE_ENV {
+        command.env_remove(name);
+    }
+    // Source access ends at capture. Only model settings belong in the container.
+    for name in [
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OPENCODE_API_KEY",
         "REVIEW_ESCALATION_MODELS",
-    ]) {
+    ] {
         if env::var_os(name).is_some() {
             command.args(["--env", name]);
         }
@@ -264,7 +254,6 @@ pub fn execute(
             design_model: design_model.into(),
             implementation_model: implementation_model.into(),
             review_model,
-            requirements: job.requirements.clone(),
             baseline: job.baseline.clone(),
             branch: job.branch.clone(),
         }),
@@ -357,11 +346,37 @@ pub fn execute(
     Ok(())
 }
 
+fn state_root() -> PathBuf {
+    env::var_os("TICKET_WORKER_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ".ticket-worker".into())
+}
+
+/// Direct CLI runs have no queue. Use the retained workspace as their snapshot.
+pub(crate) fn standalone_requirements(
+    repository: &str,
+    source: &str,
+    ticket: &str,
+) -> Result<pipeline_core::source::Requirements> {
+    let work = state_root().join(repository).join(ticket);
+    ensure!(!work.is_symlink(), "Job directory is a symlink");
+    let path = work.join("job.json");
+    ensure!(!path.is_symlink(), "Job snapshot is a symlink");
+    if path.try_exists()? {
+        let saved: Job = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(saved.repository == repository && saved.ticket == ticket, "Workspace identity mismatch");
+        return saved.requirements.context("Legacy workspace has no captured requirements. Use a fresh worker state directory");
+    }
+    work_source::capture(source, ticket)
+}
+
 fn prepare(work: &Path, remote: &str, job: &mut Job) -> Result<()> {
     let config = work.join("job.json");
     let checkout = work.join("repo");
     if config.exists() {
         let saved: Job = serde_json::from_slice(&fs::read(config)?)?;
+        ensure!(saved.requirements.is_some(),
+            "Legacy workspace has no captured requirements. Use a fresh worker state directory");
         job.baseline.clone_from(&saved.baseline);
         ensure!(
             *job == saved && sha(&job.baseline),
@@ -522,15 +537,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_checkout_rejects_changed_worker_config() {
+    fn retained_checkout_rejects_changed_requirements_or_worker_config() {
         let dir = tempfile::tempdir().unwrap();
         let mut job = Job {
             repository: "owner/repo".into(), base: "main".into(), ticket: "SA-733".into(),
-            branch: "ticket-worker/sa-733".into(), baseline: "a".repeat(40), requirements: None,
+            branch: "ticket-worker/sa-733".into(), baseline: "a".repeat(40), requirements: Some("Original".to_owned().try_into().unwrap()),
             config: Some(pipeline_core::config::parse("version: 1\ntools: {node: {version: '22'}}").unwrap()),
         };
         fs::write(dir.path().join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
         prepare(dir.path(), "", &mut job).unwrap();
+        let mut legacy = serde_json::to_value(&job).unwrap();
+        legacy.as_object_mut().unwrap().remove("requirements");
+        fs::write(dir.path().join("job.json"), legacy.to_string()).unwrap();
+        assert!(prepare(dir.path(), "", &mut job).unwrap_err().to_string().contains("Legacy workspace"));
+        fs::write(dir.path().join("job.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        job.requirements = Some("Changed".to_owned().try_into().unwrap());
+        assert!(prepare(dir.path(), "", &mut job).is_err());
+        job.requirements = Some("Original".to_owned().try_into().unwrap());
         job.config = None;
         assert!(prepare(dir.path(), "", &mut job).unwrap_err().to_string().contains("differs"));
     }

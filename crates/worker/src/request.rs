@@ -23,7 +23,6 @@ pub struct Delivery {
     pub design_model: String,
     pub implementation_model: String,
     pub review_model: Option<String>,
-    pub requirements: Option<String>,
     pub baseline: String,
     pub branch: String,
 }

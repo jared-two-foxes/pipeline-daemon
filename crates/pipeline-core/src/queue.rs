@@ -50,6 +50,9 @@ pub struct Job {
     /// Work source the reference belongs to. Queues written before sources existed are Linear.
     #[serde(default = "default_source")]
     pub source: String,
+    /// First successful source capture. Private to the queue and execution request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<crate::source::Requirements>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<crate::config::Config>,
     pub state: State,
@@ -425,6 +428,7 @@ impl Queue {
                 base: base.into(),
                 ticket: ticket.into(),
                 source: source.into(),
+                requirements: None,
                 config,
                 state: State::Queued,
                 attempts: 0,
@@ -566,6 +570,19 @@ impl Queue {
                 }
             }
             Ok(Some(job.clone()))
+        })
+    }
+
+    /// Pin the first capture before dispatch. Provider I/O runs outside the queue lock.
+    pub fn pin_requirements(&self, job: &Job, requirements: crate::source::Requirements) -> Result<crate::source::Requirements> {
+        self.access(true, |jobs| {
+            let current = jobs.jobs.iter_mut().find(|entry| entry.id == job.id)
+                .context("Claimed job no longer exists")?;
+            ensure!(current.state == State::Running && current.attempts == job.attempts
+                && current.repository == job.repository && current.base == job.base
+                && current.source == job.source && current.ticket == job.ticket,
+                "Stale source capture");
+            Ok(current.requirements.get_or_insert(requirements).clone())
         })
     }
 
@@ -748,6 +765,7 @@ mod tests {
             base: "main".into(),
             ticket: "SA-1".into(),
             source: "linear".into(),
+            requirements: None,
             config: None,
             state,
             attempts: 1,
@@ -1022,6 +1040,22 @@ mod control_surface_tests {
             Ok(())
         }).unwrap();
         (directory, queue)
+    }
+
+    #[test]
+    fn captures_are_bound_to_the_claim_and_survive_recovery() {
+        let (_directory, queue) = queue_with(State::Queued);
+        let first = queue.claim().unwrap().unwrap();
+        let pin = |job: &Job, text: &str| {
+            queue.pin_requirements(job, text.to_owned().try_into().unwrap())
+        };
+        assert_eq!(pin(&first, "original").unwrap().as_str(), "original");
+        assert_eq!(pin(&first, "replacement").unwrap().as_str(), "original");
+        queue.recover_interrupted().unwrap();
+        queue.requeue(first.id).unwrap();
+        let next = queue.claim().unwrap().unwrap();
+        assert!(pin(&first, "stale").is_err());
+        assert_eq!(next.requirements.unwrap().as_str(), "original");
     }
 
     fn emit_blocked(queue: &Queue, detail: &str) {

@@ -43,8 +43,11 @@ sudo install -d -m 0700 -o 10001 -g 10001 /srv/pipeline/{queue,jobs}
    in `deploy/daemon.env`. For private repositories set `GH_TOKEN` with
    repository read access. The supervisor uses GitHub CLI and its Git
    credential helper. Grant contents and PR write access only if enabling
-   `PIPELINE_PUBLISH=1`. The daemon forwards selected model and source keys
-   to the job. A worker does not receive the GitHub token or Docker socket.
+   `PIPELINE_PUBLISH=1`. The daemon captures Linear requirements before
+   dispatch. For a text source, mount the document directory read-only into
+   the daemon and set `PIPELINE_TEXT_SOURCE_DIR` to that mount path. Only
+   selected model keys reach the job. The container receives no Linear key,
+   GitHub token or Docker socket. See [work source upgrades](../docs/architecture/work-source.md#upgrade).
    Use single-quoted env values for literal dollar signs.
 4. Keep `PIPELINE_DRAIN` longer than `TICKET_WORKER_TIMEOUT` plus service setup,
    cleanup and publication. The defaults are 75 and 60 minutes respectively.

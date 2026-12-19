@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+work-source = { path = "../work-source" }
 publication-target = { path = "../publication-target" }
 execution-protocol = { path = "../execution-protocol" }
 delivery-adapter = { path = "../delivery-adapter" }

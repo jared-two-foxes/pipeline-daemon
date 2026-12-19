@@ -5,7 +5,7 @@ use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 #[test]
 fn successful_execution_requires_unambiguous_discovery_when_publishing() {
     let open = json!({"number":7,"html_url":"url","state":"open","base":{"ref":"main"},
-        "head":{"ref":"ticket-worker/sa-1","sha":"abc","repo":{"full_name":"owner/repo"}}});
+        "head":{"ref":"ticket-worker/fixture","sha":"abc","repo":{"full_name":"owner/repo"}}});
     let mut closed = open.clone();
     closed["state"] = json!("closed");
     let mut merged = closed.clone();
@@ -22,6 +22,7 @@ fn successful_execution_requires_unambiguous_discovery_when_publishing() {
     ] {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        fs::write(dir.join("fixture.md"), "Create a fixture").unwrap();
         for (name, script) in [
             (
                 "worker",
@@ -37,7 +38,7 @@ with open(os.environ["PIPELINE_EXECUTION_RESULT"],"w") as file:
                 "gh",
                 r#"#!/bin/sh
 case "$*" in
-  "api --paginate -X GET repos/owner/repo/pulls -f state=all -f head=owner:ticket-worker/sa-1 -f base=main") cat response ;;
+  "api --paginate -X GET repos/owner/repo/pulls -f state=all -f head=owner:ticket-worker/fixture -f base=main") cat response ;;
   *) exit 1 ;;
 esac
 "#,
@@ -58,6 +59,7 @@ esac
                 )
                 .env("PIPELINE_DAEMON_STATE", dir.join("queue"))
                 .env("LINEAR_TICKET_WORKER", dir.join("worker"))
+                .env("PIPELINE_TEXT_SOURCE_DIR", dir)
                 .env("PIPELINE_PUBLISH", publish)
                 .env_remove("PIPELINE_SLACK_WEBHOOK_URL")
                 .output()
@@ -65,7 +67,7 @@ esac
             assert!(out.status.success(), "{out:?}");
             out.stdout
         };
-        run(&["submit", "owner/repo", "main", "SA-1"]);
+        run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
         run(&["run", "--once"]);
         let status: serde_json::Value = serde_json::from_slice(&run(&["status", "1"])).unwrap();
         assert_eq!(status[0]["state"], expected, "{status}");

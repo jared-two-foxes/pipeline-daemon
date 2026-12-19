@@ -28,6 +28,16 @@ jobs:
         run: node --test worker/delivery-ready.test.mjs
       - name: Check workload dependency direction
         run: |
+          sources=$(cargo tree --locked -p work-source --edges normal,build --prefix none)
+          if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$sources"; then
+            echo "Work source providers must remain independent of queue and execution"
+            exit 1
+          fi
+          consumers=$(cargo tree --locked -p pipeline-api -p delivery-adapter --edges normal,build --prefix none)
+          if grep -Eq '^work-source ' <<< "$consumers"; then
+            echo "API and delivery may only depend on the work source protocol"
+            exit 1
+          fi
           notifications=$(cargo tree --locked -p notification-delivery --edges normal,build --prefix none)
           if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol |review-policy |ureq )' <<< "$notifications"; then
             echo "Notification delivery must remain independent of queue, workload and HTTP adapters"
@@ -56,6 +66,8 @@ jobs:
           fi
       - name: Build
         run: cargo build --locked --all-targets
+      - name: Test work source capture and resume
+        run: python3 worker/work-source-smoke.py
       - name: Test
         run: cargo test --locked
       - name: Clippy

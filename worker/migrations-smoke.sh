@@ -25,7 +25,7 @@ git init -q -b fixture "$work/repo"
 git -C "$work/repo" -c user.name=Test -c user.email=test@example.org -c commit.gpgsign=false commit --allow-empty -qm fixture
 baseline=$(git -C "$work/repo" rev-parse HEAD)
 cat > "$work/job.json" <<EOF
-{"repository":"test/example","base":"main","ticket":"TEST-1","branch":"fixture","baseline":"$baseline"}
+{"repository":"test/example","base":"main","ticket":"TEST-1","requirements":"Smoke test","branch":"fixture","baseline":"$baseline"}
 EOF
 # Stop at the first feature lookup before launching the agent.
 echo 'throw new Error("smoke stop")' > "$work/stop.mjs"
@@ -48,7 +48,7 @@ run_worker() {
     "environment":{"tools":{},"migrations":$spec},
     "policy":{"timeout_seconds":3600},
     "workload":{"delivery_pipeline":{
-        "input":{"source":"linear","ticket":"TEST-1","decisions":{"pending":[],"nonce":""}},
+        "input":{"source":"linear","ticket":"TEST-1","requirements":"Smoke test","decisions":{"pending":[],"nonce":""}},
         "design_model":"design","implementation_model":"implementation",
         "branch":"fixture","baseline":"$baseline"
     }}

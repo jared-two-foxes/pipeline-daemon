@@ -10,6 +10,7 @@ sequenceDiagram
     participant S as Supervisor
     participant W as Container worker
     participant A as Delivery adapter
+    D->>D: Capture or reuse saved requirements
     D->>S: dispatch with submitted request
     S->>S: Validate source, acquire checkout, resolve services
     S->>W: invoke with prepared request
@@ -32,6 +33,7 @@ sequenceDiagram
     "delivery_pipeline": {
       "source": "linear",
       "ticket": "SA-733",
+      "requirements": "Build the UTC scenario fixtures.",
       "decisions": {"nonce": "", "pending": []},
       "answer": null,
       "feedback": null
@@ -48,12 +50,12 @@ sequenceDiagram
 | Dispatch ID | The daemon or standalone CLI generates 32 hexadecimal characters per invocation. A retry gets a new ID. | Both processes echo the ID. It correlates results and provides no authorization or durable deduplication. |
 | Repository and base | The daemon retains submitted intent. The supervisor owns the retained checkout and its baseline. | The worker compares repository, base, ticket, branch, baseline and requirements with the retained job before provisioning. |
 | Environment | The queue retains the validated configuration snapshot. A null environment selects the existing baseline fallback. | The supervisor supplies resolved tools and optional migrations. It manages service lifetime and binds the generated database URL separately. |
-| Work source and ticket | The supervisor resolves the source reference. Text requirements are retained with the job. Linear content is retrieved during planning. | The delivery payload includes resolved text when available. |
+| Work source and ticket | The daemon [captures the problem](work-source.md) before dispatch. The standalone CLI resolves it locally. | The delivery input requires the same saved requirements on both hops. |
 | Decisions and feedback | The queue owns pending answers, references and review feedback. A separate nonce binds [input receipts](input-receipts.md). | Only pending decisions travel with the input. The adapter receives feedback and answers in memory. Old staging files are removed. |
 | Models | Supervisor settings select implementation and review models. The standalone command can specify a design model. | The prepared payload carries model names. The adapter sets the Pi review route. |
 | Timeout | The caller reads TICKET_WORKER_TIMEOUT, defaulting to one hour. | The supervisor enforces 1–86400 seconds around Docker. |
 | Publication | The daemon or standalone caller supplies the supervisor-only flag `--publish`. | No publication permission travels in the payload. The supervisor retains the existing publication implementation. |
-| Credentials | The host supplies scoped environment variables for source access, providers and managed services. | No credential fields in the protocol. Treat free text, decision proofs and the full request as sensitive. |
+| Credentials | Source access ends at capture. The supervisor configures model providers and managed services. | No credential fields in the protocol. Treat free text, decision proofs and the full request as sensitive. |
 
 The [daemon producer](../../crates/daemon/src/request.rs) sends a submitted payload to `linear-ticket-worker dispatch [--publish]`. The standalone `run` command builds the same typed submission locally. Its legacy answer and review environment inputs apply only to standalone runs. The [supervisor](../../crates/worker/src/supervisor.rs) passes a [prepared payload](../../crates/worker/src/request.rs) to `linear-ticket-worker invoke`. Both payloads use the [delivery input](../../crates/pipeline-core/src/delivery.rs). The protocol crate has no dependency on these concrete types.
 

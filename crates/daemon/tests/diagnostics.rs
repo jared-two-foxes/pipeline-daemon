@@ -1,11 +1,15 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 fn daemon(dir: &Path, args: &[&str]) -> std::process::Output {
+    if args[0] == "submit" {
+        fs::write(dir.join("fixture.md"), "Build the fixture").unwrap();
+    }
     Command::new(env!("CARGO_BIN_EXE_pipeline-daemon"))
         .args(args)
         .current_dir(dir)
         .env("PIPELINE_DAEMON_STATE", dir.join("queue"))
         .env("LINEAR_TICKET_WORKER", dir.join("worker"))
+        .env("PIPELINE_TEXT_SOURCE_DIR", dir)
         .env("PIPELINE_PUBLISH", "0")
         .env_remove("PIPELINE_SLACK_WEBHOOK_URL")
         .output()
@@ -21,7 +25,7 @@ fn diagnostic_history_survives_restart_requeue_and_answer() {
         assert!(result.status.success(), "{result:?}");
         result.stdout
     };
-    run(&["submit", "owner/repo", "main", "SA-733"]);
+    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
     let worker = dir.join("worker");
     fs::write(
         &worker,
@@ -138,7 +142,7 @@ sys.exit(1)
         assert!(!String::from_utf8_lossy(&bytes).contains("sensitive response"));
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()[0].clone()
     };
-    run(&["submit", "owner/repo", "main", "SA-733"]);
+    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
     run(&["run", "--once"]);
     assert_eq!(status()["pending_input"], 1);
     run(&["answer", "1", "1", "sensitive response"]);
@@ -181,7 +185,7 @@ exit 75
         assert!(output.status.success(), "{output:?}");
         output.stdout
     };
-    run(&["submit", "owner/repo", "main", "SA-733"]);
+    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
     run(&["run", "--once"]);
     let status =
         || serde_json::from_slice::<serde_json::Value>(&run(&["status", "1"])).unwrap()[0].clone();

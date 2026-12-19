@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum Stage {
     #[default]
     Unknown,
+    Intake,
     Startup,
     Checkout,
     Provisioning,
@@ -63,7 +64,8 @@ impl Stage {
     fn advice(self) -> &'static str {
         match self {
             Self::Unknown => "Inspect the worker, Docker state and retained checkout",
-            Self::Startup => "Check the worker executable, model and source credentials",
+            Self::Intake => "Check the source reference, access and queue storage",
+            Self::Startup => "Check the worker executable and model credentials",
             Self::Checkout => "Check Git access, checkout lock and retained job configuration",
             Self::Provisioning => {
                 "Check Docker, service startup, migrations and toolchain installation"
@@ -243,7 +245,7 @@ impl Trace {
                         stage = where_;
                     }
                     format!("{stage:?} — {message} ({detail})")
-                } else if stage == Stage::Unknown {
+                } else if matches!(stage, Stage::Unknown | Stage::Intake) {
                     detail.to_owned()
                 } else {
                     format!(

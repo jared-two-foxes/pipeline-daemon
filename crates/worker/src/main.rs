@@ -26,10 +26,9 @@ struct Job {
     ticket: String,
     branch: String,
     baseline: String,
-    /// Requirements text the attempt was started with. A changed document must not reuse
-    /// a checkout whose validation was done against different requirements.
+    /// Optional only to diagnose pre-snapshot workspaces without rebinding old evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    requirements: Option<String>,
+    requirements: Option<pipeline_core::source::Requirements>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config: Option<pipeline_core::config::Config>,
 }
@@ -107,7 +106,10 @@ fn run_cli(report: &mut ExecutionResult<Checked>) -> Result<()> {
                     _ => bail!("Expected optional --source NAME, PI-MODEL, and --publish"),
                 }
             }
+            pipeline_core::validate::validate_inputs(repository, source, ticket)?;
+            pipeline_core::validate::validate_base(base)?;
             let input = DeliveryInput {
+                requirements: supervisor::standalone_requirements(repository, source, ticket)?,
                 source: source.to_owned(),
                 ticket: ticket.clone(),
                 answer: std::env::var(pipeline_core::input::ANSWER_ENV).ok(),
