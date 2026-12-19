@@ -58,5 +58,9 @@ Never remove another dispatch's resources. Requeue after resolving the cause.
 A valid artifact or question remains recoverable independently of cleanup.
 
 For a new job with the same ticket, archive the previous checkout after
-verifying release. Back up the artifact store separately. No automatic
-workspace eviction or live process cancellation is implemented.
+verifying release. Back up the artifact store separately. Workspace eviction remains manual.
+During active cancellation the supervisor stops the recorded container and waits
+for the attached client. A failed release can be retried through the original
+dispatch, using the locked owner file, recorded container ID and PostgreSQL
+resource names and labels. A launch marker without a container ID requires
+inspection. See [durable execution](durable-execution.md).

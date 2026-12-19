@@ -88,8 +88,13 @@ pub fn render(event: &Event) -> String {
     }
     match event.kind {
         EventKind::NeedsInput => lines.push(format!(
-            "Answer: `pipeline-daemon answer {} 'TEXT'`, or POST /v1/jobs/{}/answer",
-            event.job_id, event.job_id
+            "Answer with `pipeline-daemon answer {}{} 'TEXT'` or POST /v1/jobs/{}/answer",
+            event.job_id,
+            event
+                .decision_id
+                .map(|id| format!(" {id}"))
+                .unwrap_or_default(),
+            event.job_id
         )),
         EventKind::Blocked => lines.push(format!(
             "Inspect the checkout, then: `pipeline-daemon requeue {}`",
@@ -108,6 +113,7 @@ mod tests {
         Event {
             id: 1,
             job_id: 4,
+            decision_id: Some(2),
             kind,
             ticket: "SA-1".into(),
             repository: "owner/repo".into(),
@@ -127,7 +133,7 @@ mod tests {
         ));
         assert!(text.contains("> &lt;!channel&gt; use A &amp; B"));
         assert!(!text.contains("<!channel>"));
-        assert!(text.contains("pipeline-daemon answer 4"));
+        assert!(text.contains("pipeline-daemon answer 4 2"));
     }
 
     #[test]

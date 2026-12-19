@@ -13,6 +13,15 @@ use std::{
 
 pub struct Store(PathBuf);
 
+#[derive(Debug)]
+pub struct InvalidBundle;
+impl std::fmt::Display for InvalidBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid artifact bundle")
+    }
+}
+impl std::error::Error for InvalidBundle {}
+
 fn hex(d: digest::Digest) -> String {
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -101,14 +110,14 @@ impl Store {
         v: &ValidationEvidence,
         bundle: &Path,
     ) -> Result<ArtifactRef> {
+        regular(bundle).context(InvalidBundle)?;
         fs::create_dir_all(&self.0)?;
         let staging = tempfile::tempdir_in(&self.0)?;
         let copy = staging.path().join("checked.bundle");
-        regular(bundle)?;
         fs::copy(bundle, &copy)?;
         File::open(&copy)?.sync_all()?;
         let repo = tempfile::tempdir()?;
-        verify(repo.path(), &copy, v)?;
+        verify(repo.path(), &copy, v).context(InvalidBundle)?;
         let manifest = VerifiedArtifact {
             repository: repository.into(),
             base: base.into(),

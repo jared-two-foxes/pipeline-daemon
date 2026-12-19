@@ -36,16 +36,21 @@ struct Jobs {
 
 /// Queues an event for a job. Callers hold the queue lock, and they only emit for jobs that exist.
 fn emit(jobs: &mut Jobs, job_id: u64, kind: EventKind, detail: String) {
-    let Some((ticket, repository, pull_number)) = jobs
-        .jobs
-        .iter()
-        .find(|job| job.id == job_id)
-        .map(|job| (job.ticket.clone(), job.repository.clone(), job.pull_number))
+    let Some((ticket, repository, pull_number, decision_id)) =
+        jobs.jobs.iter().find(|job| job.id == job_id).map(|job| {
+            (
+                job.ticket.clone(),
+                job.repository.clone(),
+                job.pull_number,
+                job.requested().map(|d| d.id),
+            )
+        })
     else {
         return;
     };
     jobs.last_event_id += 1;
     jobs.events.push(Event {
+        decision_id,
         delivered: false,
         id: jobs.last_event_id,
         job_id,
@@ -103,6 +108,12 @@ pub use continuation::AnswerError;
 /// Read-only job view for the status API. It omits the operator's answer text.
 #[derive(Debug, Serialize)]
 pub struct JobStatus {
+    pub delivery_id: u64,
+    pub parent_job: Option<u64>,
+    pub monitoring: bool,
+    pub cancel_requested: bool,
+    pub retry_at: Option<u64>,
+    pub publish_requested: Option<bool>,
     pub id: u64,
     pub repository: String,
     pub base: String,
@@ -127,6 +138,12 @@ pub struct JobStatus {
 impl From<&Job> for JobStatus {
     fn from(job: &Job) -> Self {
         Self {
+            delivery_id: job.delivery_id,
+            parent_job: job.parent_job,
+            monitoring: job.monitoring,
+            cancel_requested: job.cancel_requested,
+            retry_at: job.retry_at,
+            publish_requested: job.publish_requested,
             id: job.id,
             repository: job.repository.clone(),
             base: job.base.clone(),
@@ -163,16 +180,41 @@ fn unix_now() -> u64 {
 
 /// Starts a revision run for a job with pending feedback, or hands the feedback to an operator
 /// once `limit` revision rounds have run.
-fn queue_revision(jobs: &mut Jobs, id: u64, limit: u64) -> Result<()> {
+fn queue_revision(jobs: &mut Jobs, id: u64, limit: u64) -> Result<u64> {
     let entry = jobs
         .jobs
         .iter_mut()
         .find(|entry| entry.id == id)
         .context("Job is missing from the queue")?;
+    // Legacy queues can contain open reviews without a verified receipt.
+    // Only receipt-backed publications have a durable parent to link against.
+    let entry = if entry.monitoring {
+        jobs.last_id = jobs.last_id.checked_add(1).context("Job ID exhausted")?;
+        entry.monitoring = false;
+        let mut child = entry.clone();
+        child.id = jobs.last_id;
+        child.parent_job = Some(id);
+        child.reservation = Some(token()?);
+        child.kind = JobKind::Revision;
+        child.state = State::AwaitingReview;
+        child.attempts = 0;
+        child.retries = 0;
+        child.retry_at = None;
+        child.publish_requested = Some(true);
+        child.outputs.clear();
+        child.attempt_history.clear();
+        child.decisions = Default::default();
+        entry.feedback.clear();
+        jobs.jobs.push(child);
+        jobs.jobs.last_mut().unwrap()
+    } else {
+        entry
+    };
+    let id = entry.id;
     if let Some(detail) = entry.revise(limit)? {
         emit(jobs, id, EventKind::NeedsInput, detail);
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Moves feedback saved as one text block by earlier versions into the inbox.
@@ -281,6 +323,9 @@ impl Queue {
     fn migrate(state: &mut Jobs) {
         migrate_legacy_feedback(state);
         for job in &mut state.jobs {
+            if job.delivery_id == 0 {
+                job.delivery_id = job.id;
+            }
             job.migrate_decisions();
         }
     }
@@ -302,6 +347,10 @@ impl Queue {
         self.transaction(|state| operation(state).map(Change::Commit))
     }
 
+    pub fn changes(&self) -> impl FnMut() -> Result<bool> + '_ {
+        let mut watch = queue_store::Watch::default();
+        move || watch.changed(Store(&self.directory))
+    }
     pub fn acquire_daemon_lock(&self) -> Result<File> {
         Store(&self.directory).daemon_lock()
     }
@@ -318,11 +367,23 @@ impl Queue {
         ticket: &str,
         config: Option<crate::config::Config>,
     ) -> Result<u64> {
+        self.submit_request(repository, base, source, ticket, config, None)
+    }
+
+    pub fn submit_request(
+        &self,
+        repository: &str,
+        base: &str,
+        source: &str,
+        ticket: &str,
+        config: Option<crate::config::Config>,
+        publish_requested: Option<bool>,
+    ) -> Result<u64> {
         validate_inputs(repository, source, ticket).map_err(SubmitError::Invalid)?;
         validate_base(base).map_err(SubmitError::Invalid)?;
         self.update(|state| {
             if state.jobs.iter().any(|job| {
-                job.state != State::Done
+                (!matches!(job.state, State::Done | State::Cancelled) || job.monitoring)
                     && job.repository.eq_ignore_ascii_case(repository)
                     && job.source == source
                     && job.ticket == ticket
@@ -332,6 +393,14 @@ impl Queue {
             let id = state.last_id.checked_add(1).context("Job ID exhausted")?;
             state.last_id = id;
             state.jobs.push(Job {
+                delivery_id: id,
+                reservation: Some(token()?),
+                parent_job: None,
+                monitoring: false,
+                publish_requested,
+                cancel_requested: false,
+                retry_at: None,
+                retries: 0,
                 id,
                 repository: repository.into(),
                 base: base.into(),
@@ -431,8 +500,22 @@ impl Queue {
         })
     }
 
-    /// Marks jobs left running by a previous daemon as blocked, because their outcome is unknown.
+    /// Serialize cancellation intent with binding and completion.
+    pub fn cancel(&self, id: u64) -> Result<()> {
+        self.update(|jobs| {
+            let job = jobs
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id)
+                .context("Unknown job")?;
+            job.cancel()
+        })
+    }
+
     pub fn recover_interrupted(&self) -> Result<()> {
+        self.reconcile(&[])
+    }
+    pub fn reconcile(&self, safe: &[(u64, u64)]) -> Result<()> {
         self.transaction(|state| {
             let interrupted: Vec<u64> = state
                 .jobs
@@ -448,9 +531,16 @@ impl Queue {
                 .iter_mut()
                 .filter(|job| job.state == State::Running)
             {
-                job.interrupt();
+                job.interrupt(safe.contains(&(job.id, job.attempts)));
             }
             for id in interrupted {
+                if state
+                    .jobs
+                    .iter()
+                    .any(|j| j.id == id && j.state == State::Queued)
+                {
+                    continue;
+                }
                 emit(
                     state,
                     id,
@@ -464,16 +554,38 @@ impl Queue {
 
     /// Moves the next queued job to running and returns it, or `None` when idle.
     pub fn claim(&self) -> Result<Option<Job>> {
+        self.claim_with_policy(None)
+    }
+
+    pub fn next_retry(&self) -> Result<Option<u64>> {
+        self.read(|state| {
+            Ok(state
+                .jobs
+                .iter()
+                .filter(|job| job.state == State::Queued)
+                .filter_map(|job| job.retry_at)
+                .min()
+                .map(|at| at.saturating_sub(unix_now())))
+        })
+    }
+
+    pub fn claim_with_policy(&self, publish: Option<bool>) -> Result<Option<Job>> {
         self.transaction(|state| {
             // Rotate at the last claim so a retry cannot monopolize the worker.
             let next = state
                 .jobs
                 .iter_mut()
-                .filter(|job| job.state == State::Queued)
+                .filter(|job| {
+                    job.state == State::Queued && job.retry_at.is_none_or(|at| at <= unix_now())
+                })
                 .min_by_key(|job| (job.id <= state.last_claimed, job.id));
             let Some(job) = next else {
                 return Ok(Change::Read(None));
             };
+            if job.reservation.is_none() && job.execution.is_none() {
+                job.reservation = Some(token()?);
+            }
+            job.publish_requested = job.publish_requested.or(publish);
             job.claim()?;
             state.last_claimed = job.id;
             Ok(Change::Commit(Some(job.clone())))
@@ -572,12 +684,22 @@ impl Queue {
                 .iter_mut()
                 .find(|entry| entry.id == id)
                 .context("Running job is missing from the queue")?;
+            let outcome = if entry.cancel_requested
+                && !matches!(
+                    outcome,
+                    AttemptOutcome::PullRequest { .. } | AttemptOutcome::Blocked(_)
+                ) {
+                AttemptOutcome::Cancelled
+            } else {
+                outcome
+            };
             let state = outcome.state();
             let event_detail = entry.finish(claim, outcome, trace)?;
             let kind = match state {
                 State::AwaitingInput => Some(EventKind::NeedsInput),
                 State::Blocked => Some(EventKind::Blocked),
                 State::AwaitingReview => Some(EventKind::PullRequestOpened),
+                State::Done if entry.monitoring => Some(EventKind::PullRequestOpened),
                 State::Done => Some(EventKind::Finished),
                 _ => None,
             };
@@ -653,7 +775,7 @@ impl Queue {
         Ok(self
             .jobs(None)?
             .into_iter()
-            .filter(|job| job.state == State::AwaitingReview)
+            .filter(|job| job.watching())
             .collect())
     }
 
@@ -672,10 +794,7 @@ impl Queue {
                 .iter_mut()
                 .find(|entry| entry.id == id)
                 .context("Job is missing from the queue")?;
-            ensure!(
-                entry.state == State::AwaitingReview,
-                "Job is not awaiting review"
-            );
+            ensure!(entry.watching(), "Job is not awaiting review");
             for key in handled {
                 if !entry.handled_reviews.contains(key) {
                     entry.handled_reviews.push(key.clone());
@@ -685,13 +804,13 @@ impl Queue {
                 return Ok(());
             }
             entry.feedback.extend(items);
-            queue_revision(jobs, id, limit)
+            queue_revision(jobs, id, limit).map(|_| ())
         })
     }
 
     /// Adds operator feedback to a job whose pull request is open. A revision run is queued
     /// under the same limit as review comments.
-    pub fn submit_feedback(&self, id: u64, text: &str, limit: u64) -> Result<()> {
+    pub fn submit_feedback(&self, id: u64, text: &str, limit: u64) -> Result<u64> {
         let text = text.trim();
         if text.is_empty() {
             return Err(FeedbackError::Invalid("Feedback must not be empty".into()).into());
@@ -708,7 +827,7 @@ impl Queue {
                 .iter_mut()
                 .find(|entry| entry.id == id)
                 .ok_or(FeedbackError::NotFound)?;
-            if entry.state != State::AwaitingReview {
+            if !entry.watching() {
                 return Err(FeedbackError::NotAwaitingReview.into());
             }
             let received = unix_now();
@@ -731,6 +850,10 @@ impl Queue {
                 .iter_mut()
                 .find(|entry| entry.id == id)
                 .context("Job is missing from the queue")?;
+            if entry.monitoring {
+                entry.monitoring = false;
+                return Ok(());
+            }
             entry.close_review(detail.clone())?;
             emit(jobs, id, EventKind::Finished, detail);
             Ok(())
@@ -748,6 +871,14 @@ mod tests {
             directory: directory.path().to_path_buf(),
         };
         let job = Job {
+            delivery_id: 1,
+            reservation: None,
+            parent_job: None,
+            monitoring: false,
+            publish_requested: None,
+            cancel_requested: false,
+            retry_at: None,
+            retries: 0,
             id: 1,
             repository: "owner/repo".into(),
             base: "main".into(),

@@ -35,6 +35,7 @@ struct Target {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submission {
+    publish: Option<bool>,
     repository: String,
     base: String,
     ticket: String,
@@ -107,6 +108,24 @@ struct FeedbackSubmission {
 struct AnswerSubmission {
     decision_id: Option<u64>,
     answer: String,
+}
+
+async fn cancel_job(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authorized(&server, &headers) {
+        return unauthorized();
+    }
+    match tokio::task::spawn_blocking(move || server.queue.cancel(id)).await {
+        Ok(Ok(())) => Json(json!({"id":id,"cancel_requested":true})).into_response(),
+        Ok(Err(_)) => response(StatusCode::CONFLICT, "Unable to request cancellation"),
+        Err(_) => response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cancellation task failed",
+        ),
+    }
 }
 
 async fn requeue_job(State(server): State<Arc<Server>>, Path(id): Path<u64>, headers: HeaderMap) -> Response {
@@ -217,7 +236,7 @@ async fn feedback_job(
     })
     .await
     {
-        Ok(Ok(())) => Json(json!({ "id": id, "accepted": true })).into_response(),
+        Ok(Ok(revision)) => Json(json!({ "id": id, "accepted": true, "revision_job": revision })).into_response(),
         Ok(Err(error)) => match error.downcast_ref::<FeedbackError>() {
             Some(FeedbackError::NotFound) => response(StatusCode::NOT_FOUND, "No job has that ID"),
             Some(FeedbackError::NotAwaitingReview) => {
@@ -374,7 +393,7 @@ async fn submit(State(server): State<Arc<Server>>, request: Request) -> Response
     let source = job.source.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        server.queue.submit_with_config(&repository, &base, &source, &job.ticket, job.config)
+        server.queue.submit_request(&repository, &base, &source, &job.ticket, job.config, job.publish)
     }).await {
         Ok(Ok(id)) => (StatusCode::ACCEPTED, Json(json!({ "id": id, "state": "queued" }))).into_response(),
         Ok(Err(error)) if matches!(error.downcast_ref(), Some(SubmitError::Invalid(_))) => {
@@ -426,6 +445,7 @@ fn serve() -> Result<()> {
             .route("/v1/jobs/{id}/decisions", get(job_decisions))
             .route("/v1/jobs/{id}/answer", post(answer_job))
             .route("/v1/jobs/{id}/feedback", get(job_feedback).post(feedback_job))
+            .route("/v1/jobs/{id}/cancel", post(cancel_job))
             .route("/v1/jobs/{id}/requeue", post(requeue_job))
             .route("/v1/events", get(list_events))
             .with_state(server);

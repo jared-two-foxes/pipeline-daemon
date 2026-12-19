@@ -582,6 +582,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "local-execution"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "artifact-store",
+ "continuation",
+ "execution-protocol",
+ "execution-service",
+ "pipeline-core",
+ "publisher",
+ "serde_json",
+ "work-source",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -687,11 +702,10 @@ name = "pipeline-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "artifact-store",
  "dotenvy",
  "execution-protocol",
- "execution-service",
  "libc",
+ "local-execution",
  "notification-delivery",
  "pipeline-core",
  "publication-target",

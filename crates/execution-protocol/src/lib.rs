@@ -1,6 +1,6 @@
 //! One structured result per invocation. Processes use private, fresh paths.
-pub mod lifecycle;
 pub mod event;
+pub mod lifecycle;
 pub mod receipt;
 mod request;
 pub use request::{DispatchId, ExecutionPolicy, ExecutionRequest, WorkspaceSpec};
@@ -57,6 +57,7 @@ pub enum Incident {
     Invocation,
     Transport,
     Verification,
+    Export,
     Publication,
 }
 
@@ -69,7 +70,7 @@ pub enum Version {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionResult<T> {
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_id: Option<DispatchId>,
     pub version: Version,
     pub outcome: ExecutionOutcome<T>,
@@ -77,7 +78,7 @@ pub struct ExecutionResult<T> {
     pub artifact: Option<artifact_protocol::ArtifactRef>,
     pub incident: Option<Incident>,
     pub cleanup: Cleanup,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<lifecycle::Release>,
 }
 

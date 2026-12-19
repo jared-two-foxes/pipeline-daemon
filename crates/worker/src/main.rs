@@ -51,6 +51,12 @@ const USAGE: &str = "Usage: linear-ticket-worker run OWNER/REPO BASE REFERENCE [
 fn run_cli(report: &mut ExecutionResult<Checked>) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, repository, ticket, dispatch] if mode == "export" => {
+            supervisor::retry_export(repository, ticket, dispatch)
+        }
+        [mode, repository, ticket, dispatch] if mode == "reconcile-release" => {
+            supervisor::reconcile_release(repository, ticket, dispatch)
+        }
         [mode] if mode == "invoke" => {
             let request = request::Prepared::read(std::io::stdin().lock())?;
             report.dispatch_id = Some(request.dispatch_id.clone());

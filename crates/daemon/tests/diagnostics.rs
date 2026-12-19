@@ -25,7 +25,14 @@ fn diagnostic_history_survives_restart_requeue_and_answer() {
         assert!(result.status.success(), "{result:?}");
         result.stdout
     };
-    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
+    run(&[
+        "submit",
+        "owner/repo",
+        "main",
+        "fixture",
+        "--source",
+        "text",
+    ]);
     let worker = dir.join("worker");
     fs::write(
         &worker,
@@ -142,7 +149,14 @@ sys.exit(1)
         assert!(!String::from_utf8_lossy(&bytes).contains("sensitive response"));
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()[0].clone()
     };
-    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
+    run(&[
+        "submit",
+        "owner/repo",
+        "main",
+        "fixture",
+        "--source",
+        "text",
+    ]);
     run(&["run", "--once"]);
     assert_eq!(status()["pending_input"], 1);
     run(&["answer", "1", "1", "sensitive response"]);
@@ -185,7 +199,14 @@ exit 75
         assert!(output.status.success(), "{output:?}");
         output.stdout
     };
-    run(&["submit", "owner/repo", "main", "fixture", "--source", "text"]);
+    run(&[
+        "submit",
+        "owner/repo",
+        "main",
+        "fixture",
+        "--source",
+        "text",
+    ]);
     run(&["run", "--once"]);
     let status =
         || serde_json::from_slice::<serde_json::Value>(&run(&["status", "1"])).unwrap()[0].clone();
@@ -198,4 +219,146 @@ exit 75
         .as_str()
         .unwrap()
         .contains("Missing or invalid"));
+}
+
+#[test]
+fn cancel_active_execution_once_and_prevent_redispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let worker = dir.join("worker");
+    fs::write(
+        &worker,
+        r#"#!/usr/bin/env python3
+import json,sys,os,pathlib,time
+request=json.load(sys.stdin)
+pathlib.Path("started").touch(exist_ok=False)
+for _ in range(500):
+    if pathlib.Path(os.environ["PIPELINE_CANCEL_FILE"]).exists(): break
+    time.sleep(.01)
+else: sys.exit(2)
+result=dict(version="1",dispatch_id=request["dispatch_id"],cleanup="complete",
+    outcome=dict(reported=dict(type="cancelled")))
+pathlib.Path(os.environ["PIPELINE_EXECUTION_RESULT"]).write_text(json.dumps(result))
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(daemon(
+        dir,
+        &[
+            "submit",
+            "owner/repo",
+            "main",
+            "fixture",
+            "--source",
+            "text"
+        ]
+    )
+    .status
+    .success());
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| daemon(dir, &["run", "--once"]));
+        for _ in 0..500 {
+            if dir.join("started").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dir.join("started").exists());
+        for _ in 0..2 {
+            assert!(daemon(dir, &["cancel", "1"]).status.success());
+        }
+        assert!(running.join().unwrap().status.success());
+    });
+    assert!(daemon(dir, &["run", "--once"]).status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&daemon(dir, &["status"]).stdout).unwrap();
+    assert_eq!(rows[0]["state"], "cancelled", "{rows}");
+    assert_eq!(rows[0]["attempts"], 1);
+}
+
+#[test]
+fn startup_failure_defers_claim_and_preserves_requested_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let result = daemon(dir.path(), args);
+        assert!(result.status.success(), "{result:?}");
+        result.stdout
+    };
+    run(&[
+        "submit",
+        "owner/repo",
+        "main",
+        "fixture",
+        "--source",
+        "text",
+        "--publish",
+        "true",
+    ]);
+    run(&["run", "--once"]);
+    run(&["run", "--once"]);
+    let rows: serde_json::Value = serde_json::from_slice(&run(&["status"])).unwrap();
+    let job = &rows[0];
+    assert_eq!(job["state"], "queued", "{rows}");
+    assert_eq!(job["attempts"], 1);
+    assert!(job["retry_at"].is_number());
+    assert_eq!(job["execution"]["publish"], true);
+    run(&["cancel", "1"]);
+    run(&["run", "--once"]);
+    let record: serde_json::Value = serde_json::from_slice(&run(&[
+        "execution",
+        job["execution"]["id"].as_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(record["status"]["state"], "cancelled");
+}
+
+#[test]
+fn reconcile_failed_cleanup_without_a_second_invocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let worker = dir.join("worker");
+    fs::write(&worker,r#"#!/usr/bin/env python3
+import json,sys,os,pathlib
+path=pathlib.Path("dispatch")
+if sys.argv[1]=="reconcile-release":
+    assert sys.argv[2:]==["owner/repo","fixture",path.read_text()]
+    pathlib.Path("released").touch(exist_ok=False)
+    sys.exit(0)
+request=json.load(sys.stdin)
+path.touch(exist_ok=False)
+path.write_text(request["dispatch_id"])
+result=dict(version="1",dispatch_id=request["dispatch_id"],cleanup="failed",release="workspace_retained",
+    outcome=dict(reported=dict(type="needs_input",data="Which tenant?")))
+pathlib.Path(os.environ["PIPELINE_EXECUTION_RESULT"]).write_text(json.dumps(result))
+sys.exit(75)
+"#).unwrap();
+    fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = daemon(dir, args);
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    run(&[
+        "submit",
+        "owner/repo",
+        "main",
+        "fixture",
+        "--source",
+        "text",
+    ]);
+    run(&["run", "--once"]);
+    for _ in 0..2 {
+        run(&["run", "--once"]);
+    }
+    assert!(dir.join("released").exists());
+    let jobs: serde_json::Value = serde_json::from_slice(&run(&["status"])).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&run(&[
+        "execution",
+        jobs[0]["execution"]["id"].as_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(record["attempts"][0]["release"], "released");
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["pending_input"], 1);
 }

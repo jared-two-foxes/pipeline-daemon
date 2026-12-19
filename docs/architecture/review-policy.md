@@ -8,7 +8,7 @@ for background polling and the read-only `reviews JOB_ID` command.
 | GitHub adapter | Read the current login, normalize change requests and inline comments, and look up repository permissions through `gh`. |
 | Review policy | Classify each item in order and return the reason for ignoring it or the requested change. |
 | Daemon | Poll open pull requests, display assessments to operators and submit new keys and eligible feedback to the queue. |
-| Queue | Persist handled keys, apply the revision budget and transition the job. |
+| Queue | Persist handled keys, apply the delivery revision budget and link a revision job to the completed parent. |
 
 ## Scope and lifetime
 

@@ -24,6 +24,27 @@ impl Store {
     fn path(&self, id: &ExecutionId) -> PathBuf {
         self.0.join(format!("{}.json", id.as_str()))
     }
+    pub fn request_cancel(&self, id: &ExecutionId) -> Result<()> {
+        let record = self.inspect(id)?.context("Missing execution")?;
+        let marker = self.path(id).with_extension("cancel");
+        if !marker.try_exists()? {
+            File::create(&marker)?.sync_all()?;
+            File::open(&self.0)?.sync_all()?;
+        }
+        // An active supervisor owns the lease and observes the marker itself.
+        if matches!(
+            record.state(),
+            ExecutionState::Pending
+                | ExecutionState::AwaitingInput { .. }
+                | ExecutionState::NotStarted { .. }
+                | ExecutionState::Failed { .. }
+        ) {
+            if let Ok(mut lease) = self.acquire(id, &record.request, false) {
+                lease.cancel()?;
+            }
+        }
+        Ok(())
+    }
     pub fn inspect(&self, id: &ExecutionId) -> Result<Option<Execution>> {
         let file = match File::open(self.path(id)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -43,7 +64,9 @@ impl Store {
                         last && attempt.finished_at.is_some()
                             && artifact.dispatch_id == attempt.dispatch_id.as_str(),
                     Cancelled => last && attempt.finished_at.is_some(),
-                    Failed { .. } | AwaitingInput { .. } => attempt.finished_at.is_some(),
+                    ExportPending { .. } => last && attempt.finished_at.is_some(),
+                    NotStarted { .. } | Failed { .. } | AwaitingInput { .. } =>
+                        attempt.finished_at.is_some(),
                 },
                 "Invalid execution history"
             );
@@ -86,6 +109,9 @@ impl Store {
     }
 }
 impl Lease {
+    pub fn cancellation_path(&self) -> PathBuf {
+        self.path.with_extension("cancel")
+    }
     pub fn record(&self) -> &Execution {
         &self.record
     }
@@ -151,12 +177,43 @@ impl Lease {
         attempt.release = release;
         self.persist()
     }
+    pub fn exported(&mut self, artifact: ArtifactRef) -> Result<()> {
+        let last = self
+            .record
+            .attempts
+            .last_mut()
+            .context("No export pending")?;
+        let ExecutionState::ExportPending { evidence } = &last.outcome else {
+            anyhow::bail!("No export pending")
+        };
+        ensure!(
+            artifact.dispatch_id == last.dispatch_id.as_str() && evidence["head"] == artifact.head,
+            "Export identity mismatch"
+        );
+        last.outcome = ExecutionState::Completed { artifact };
+        self.persist()
+    }
+    pub fn confirm_release(&mut self, dispatch: &DispatchId) -> Result<()> {
+        let attempt = self
+            .record
+            .attempts
+            .iter_mut()
+            .find(|a| &a.dispatch_id == dispatch)
+            .context("Unknown dispatch")?;
+        ensure!(
+            attempt.finished_at.is_some() && attempt.cleanup_failed,
+            "No release obligation"
+        );
+        attempt.cleanup_failed = false;
+        attempt.release = Some(Release::Released);
+        self.persist()
+    }
     pub fn cancel(&mut self) -> Result<()> {
         use ExecutionState::*;
         ensure!(
             matches!(
                 self.record.state(),
-                Pending | Failed { .. } | AwaitingInput { .. } | Cancelled
+                Pending | NotStarted { .. } | Failed { .. } | AwaitingInput { .. } | Cancelled
             ),
             "Cannot cancel a running or completed execution"
         );

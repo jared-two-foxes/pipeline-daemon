@@ -44,6 +44,7 @@ impl Snapshot {
 
 #[must_use = "release the lease once all workspace writers have stopped"]
 pub struct Lease {
+    _owner: fs::File,
     work: PathBuf,
     lock: PathBuf,
     dispatch: String,
@@ -67,6 +68,11 @@ fn directory(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self._owner.unlock();
+    }
+}
 impl Lease {
     pub fn acquire(root: &Path, repository: &str, ticket: &str, dispatch: &str) -> Result<Self> {
         pipeline_core::validate::validate_repository(repository)?;
@@ -83,13 +89,51 @@ impl Lease {
         let lock = parent.join(format!("{ticket}.lock"));
         fs::create_dir(&lock).with_context(|| format!("Acquiring {}", lock.display()))?;
         let mut owner = fs::File::create_new(lock.join("dispatch"))?;
+        owner.try_lock()?;
         owner.write_all(dispatch.as_bytes())?;
         owner.sync_all()?;
         Ok(Self {
+            _owner: owner,
             work,
             lock,
             dispatch: dispatch.into(),
         })
+    }
+    /// Recover only after the supervisor has returned a failed release receipt.
+    /// A still running owner, a replacement dispatch or a symlink fails closed.
+    pub fn retained(
+        root: &Path,
+        repository: &str,
+        ticket: &str,
+        dispatch: &str,
+    ) -> Result<Option<Self>> {
+        pipeline_core::validate::validate_repository(repository)?;
+        ensure!(
+            dispatch.len() == 32 && dispatch.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid dispatch"
+        );
+        let mut parent = root.canonicalize()?;
+        for name in repository.split('/') {
+            parent = directory(&parent, name)?;
+        }
+        let work = directory(&parent, ticket)?;
+        let lock = parent.join(format!("{ticket}.lock"));
+        match lock.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            metadata => ensure!(metadata?.is_dir(), "Invalid lease directory"),
+        }
+        let path = lock.join("dispatch");
+        ensure!(path.symlink_metadata()?.is_file(), "Invalid lease owner");
+        let owner = fs::File::open(path)?;
+        owner.try_lock().context("Workspace is still active")?;
+        let lease = Self {
+            _owner: owner,
+            lock,
+            work,
+            dispatch: dispatch.into(),
+        };
+        lease.verify_owner()?;
+        Ok(Some(lease))
     }
     pub fn work(&self) -> &Path {
         &self.work
@@ -154,7 +198,7 @@ impl Lease {
             );
         }
         fs::remove_file(owner)?;
-        fs::remove_dir(self.lock)?;
+        fs::remove_dir(&self.lock)?;
         Ok(())
     }
 }
@@ -437,4 +481,18 @@ mod tests {
         let error = sync_pull_request_branch(&checkout, "feature").unwrap_err();
         assert!(error.to_string().contains("diverged"));
     }
+}
+
+#[test]
+fn retained_lease_requires_matching_dispatch_and_inactive_owner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let id = "a".repeat(32);
+    let acquire = |dispatch: &str| Lease::retained(dir.path(), "owner/repo", "SA-1", dispatch);
+    let active = Lease::acquire(dir.path(), "owner/repo", "SA-1", &id)?;
+    assert!(acquire(&id).is_err());
+    drop(active);
+    assert!(acquire(&"b".repeat(32)).is_err());
+    acquire(&id)?.unwrap().release()?;
+    assert!(acquire(&id)?.is_none());
+    Ok(())
 }

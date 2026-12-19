@@ -28,6 +28,12 @@ jobs:
         run: node --test worker/delivery-ready.test.mjs
       - name: Check workload dependency direction
         run: |
+          direct=$(cargo tree --locked -p pipeline-daemon --depth 1 --edges normal,build --prefix none)
+          if grep -Eq '^(execution-service|execution-client|execution-store|artifact-store|delivery-adapter|linear-ticket-worker) ' <<< "$direct" ||
+             grep -REq 'DeliveryInput|Workload::DeliveryPipeline|delivery::timeout|LINEAR_TICKET_WORKER' crates/daemon/src; then
+            echo "Keep concrete execution and workload selection behind local-execution"
+            exit 1
+          fi
           runtime=$(cargo tree --locked -p runtime-manager --edges normal,build --prefix none)
           workspace=$(cargo tree --locked -p workspace-manager --edges normal,build --prefix none)
           leaf=$(cargo tree --locked -p continuation -p queue-store --edges normal,build --prefix none)

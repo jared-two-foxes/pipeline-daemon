@@ -11,14 +11,14 @@ fn successful_execution_requires_unambiguous_discovery_when_publishing() {
     let mut merged = closed.clone();
     merged["merged_at"] = json!("2026-01-01T00:00:00Z");
     for (publish, response, expected, number) in [
-        ("1", json!([open]), "awaiting_review", Some(7)),
+        ("1", json!([open]), "done", Some(7)),
         ("1", json!([closed]), "done", Some(7)),
         ("1", json!([merged]), "done", Some(7)),
         ("1", json!([open, closed]), "blocked", None),
         ("1", json!([]), "blocked", None),
         ("1", json!(null), "blocked", None),
         ("0", json!([]), "done", None),
-        ("0", json!([open]), "awaiting_review", Some(7)),
+        ("0", json!([open]), "done", None),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -28,7 +28,14 @@ fn successful_execution_requires_unambiguous_discovery_when_publishing() {
                 "worker",
                 r#"#!/usr/bin/env python3
 import json,sys,os,hashlib,subprocess,pathlib
+if sys.argv[1]=="export":
+    workspace,base,evidence=json.load(sys.stdin)
+    artifact=json.loads(pathlib.Path("retry-artifact").read_text())
+    assert sys.argv[4]==artifact["dispatch_id"] and artifact["head"]==evidence["head"]
+    print(json.dumps(artifact))
+    sys.exit(0)
 assert sys.argv[1:] == ["dispatch"]
+assert not pathlib.Path("retry-artifact").exists()
 pathlib.Path("before-handoff").write_bytes(pathlib.Path("queue/queue.json").read_bytes())
 def git(*args):
     return subprocess.check_output(["git","-c","user.name=test","-c","user.email=test@example.org",*args]).decode().strip()
@@ -59,6 +66,11 @@ for name in ["response","open"]:
     path=pathlib.Path(name)
     path.write_text(path.read_text().replace("abc",head))
 with open(os.environ["PIPELINE_EXECUTION_RESULT"],"w") as file:
+    if pathlib.Path("fail-export").exists():
+        pathlib.Path("retry-artifact").write_text(json.dumps(artifact))
+        json.dump(dict(version="1",dispatch_id=dispatch,cleanup="complete",incident="export",
+            outcome=dict(reported=dict(type="completed",data=validation))),file)
+        sys.exit(1)
     json.dump(dict(version="1", dispatch_id=request["dispatch_id"], cleanup="complete",
         outcome=dict(reported=dict(type="completed", data=validation)),artifact=artifact), file)
 "#,
@@ -114,10 +126,35 @@ esac
             "--source",
             "text",
         ]);
+        let export_retry = publish == "0" && response == json!([open]);
+        if export_retry {
+            fs::write(dir.join("fail-export"), "").unwrap();
+        }
         run(&["run", "--once"]);
+        if export_retry {
+            let queued: serde_json::Value = serde_json::from_slice(&run(&["status", "1"])).unwrap();
+            assert_eq!(queued[0]["state"], "queued", "{queued}");
+            let path = dir.join("queue/queue.json");
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            saved["jobs"][0]["retry_at"] = json!(0);
+            fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            run(&["run", "--once"]);
+        }
         let status: serde_json::Value = serde_json::from_slice(&run(&["status", "1"])).unwrap();
         assert_eq!(status[0]["state"], expected, "{status}");
         assert_eq!(status[0]["pull_number"], json!(number));
+        if publish == "1" && response == json!([open]) {
+            assert_eq!(status[0]["monitoring"], true);
+            run(&["feedback", "1", "fix it"]);
+            let rows: serde_json::Value = serde_json::from_slice(&run(&["status"])).unwrap();
+            assert_eq!(rows[0]["outputs"], status[0]["outputs"]);
+            assert_eq!(rows[0]["state"], "done");
+            assert_eq!(rows[1]["parent_job"], 1);
+            assert_eq!(rows[1]["delivery_id"], rows[0]["delivery_id"]);
+            assert_eq!(rows[1]["workspace_id"], rows[0]["workspace_id"]);
+            assert_eq!(rows[1]["outputs"], json!([]));
+        }
         let output = &status[0]["outputs"][0];
         assert_eq!(output["pending"], expected == "blocked");
         let id = output["execution_id"].as_str().unwrap();
@@ -125,6 +162,7 @@ esac
             || serde_json::from_slice::<serde_json::Value>(&run(&["execution", id])).unwrap();
         let record = inspect();
         assert_eq!(record["status"]["state"], "completed");
+        assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
         assert_eq!(record["status"]["artifact"], output["artifact"]);
         if publish == "0" && response == json!([]) {
             // Simulate losing the daemon after the service persisted completion but
@@ -132,8 +170,6 @@ esac
             fs::copy(dir.join("before-handoff"), dir.join("queue/queue.json")).unwrap();
             fs::remove_file(dir.join("worker")).unwrap();
             fs::remove_file(dir.join("fixture.md")).unwrap();
-            run(&["run", "--once"]);
-            run(&["requeue", "1"]);
             run(&["run", "--once"]);
             let resumed: serde_json::Value =
                 serde_json::from_slice(&run(&["status", "1"])).unwrap();
@@ -167,7 +203,7 @@ esac
             assert_eq!(fs::read_to_string(dir.join("response")).unwrap(), "[]");
             fs::write(&bundle, original).unwrap();
             let resumed = retry();
-            assert_eq!(resumed[0]["state"], "awaiting_review", "{resumed}");
+            assert_eq!(resumed[0]["state"], "done", "{resumed}");
             let saved = &resumed[0]["outputs"][0];
             assert_eq!(saved["artifact"], *artifact);
             assert_eq!(saved["pending"], false);

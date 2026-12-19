@@ -6,12 +6,11 @@ rust-version.workspace = true
 
 [dependencies]
 publisher = { path = "../publisher" }
-artifact-store = { path = "../artifact-store" }
 work-source = { path = "../work-source" }
 publication-target = { path = "../publication-target" }
 notification-delivery = { path = "../notification-delivery" }
 review-policy = { path = "../review-policy" }
-execution-service = { path = "../execution-service" }
+local-execution = { path = "../local-execution" }
 execution-protocol = { path = "../execution-protocol" }
 anyhow = "1"
 dotenvy = "0.15.7"

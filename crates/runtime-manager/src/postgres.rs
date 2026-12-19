@@ -229,7 +229,53 @@ impl PostgresService {
                 ),
             );
     }
+}
 
+pub(super) fn cleanup_record(record: &str) -> Result<()> {
+    let token = record
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("network=pipeline-job-"))
+        .unwrap_or("");
+    ensure!(
+        token.len() == 32
+            && token.bytes().all(|b| b.is_ascii_hexdigit())
+            && record == format!("network=pipeline-job-{token}\npostgres=pipeline-db-{token}\n"),
+        "Invalid service ownership record"
+    );
+    Resources {
+        token,
+        network: &format!("pipeline-job-{token}"),
+        container: &format!("pipeline-db-{token}"),
+    }
+    .cleanup()
+}
+
+impl PostgresService {
+    #[cfg(test)]
+    fn owned(&self, kind: &str, name: &str) -> Result<Vec<String>> {
+        Resources {
+            token: &self.token,
+            network: &self.network,
+            container: &self.container,
+        }
+        .owned(kind, name)
+    }
+    pub(crate) fn cleanup(&self) -> Result<()> {
+        Resources {
+            token: &self.token,
+            network: &self.network,
+            container: &self.container,
+        }
+        .cleanup()
+    }
+}
+struct Resources<'a> {
+    token: &'a str,
+    network: &'a str,
+    container: &'a str,
+}
+impl Resources<'_> {
     fn owned(&self, kind: &str, name: &str) -> Result<Vec<String>> {
         let mut command = docker("15s");
         command.args([kind, "ls"]);
@@ -265,19 +311,19 @@ impl PostgresService {
     }
 
     pub(crate) fn cleanup(&self) -> Result<()> {
-        for id in self.owned("container", &self.container)? {
+        for id in self.owned("container", self.container)? {
             let _ = quiet(docker("30s").args(["container", "rm", "--force", "--volumes", &id]));
         }
         ensure!(
-            self.owned("container", &self.container)?.is_empty(),
+            self.owned("container", self.container)?.is_empty(),
             "Could not remove {}",
             self.container
         );
-        for id in self.owned("network", &self.network)? {
+        for id in self.owned("network", self.network)? {
             let _ = quiet(docker("30s").args(["network", "rm", &id]));
         }
         ensure!(
-            self.owned("network", &self.network)?.is_empty(),
+            self.owned("network", self.network)?.is_empty(),
             "Could not remove {}",
             self.network
         );

@@ -1,6 +1,6 @@
 # Daemon execution loop
 
-[Implemented subsystems](daemon-subsystems.md) · [Work source](work-source.md) · [Notification delivery](notification-delivery.md) · [Review policy](review-policy.md) · [Ownership](ownership.md) · [Current flows](current/02-flows.md)
+[Acceptance review](acceptance.md) · [Implemented subsystems](daemon-subsystems.md) · [Work source](work-source.md) · [Notification delivery](notification-delivery.md) · [Review policy](review-policy.md) · [Ownership](ownership.md) · [Current flows](current/02-flows.md)
 
 The daemon answers one question each time it wakes up. **Given the submission and the last confirmed outcome, what action is due now?** A job is the daemon's obligation to fulfil a submission. Delivery Pipeline owns the effort to produce the implementation. A job can span several dispatches of the same delivery.
 

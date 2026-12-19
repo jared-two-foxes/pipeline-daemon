@@ -30,6 +30,16 @@ pub fn validate(m: &VerifiedArtifact, repository: &str, base: &str, ticket: &str
     Ok(())
 }
 
+/// Publish a stored reference using the configured local artifact backend.
+pub fn reconcile(
+    r: &ArtifactRef,
+    repository: &str,
+    base: &str,
+    ticket: &str,
+) -> Result<(publication_target::State, PublicationReceipt)> {
+    publish(&Store::from_env(), r, repository, base, ticket)
+}
+
 pub fn publish(
     store: &Store,
     r: &ArtifactRef,
