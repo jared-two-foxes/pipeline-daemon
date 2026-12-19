@@ -2,22 +2,12 @@
 //! reads tokens itself.
 
 use anyhow::{bail, Context, Result};
+use review_policy::Feedback;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::process::Command;
 
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 20;
-
-/// One item a reviewer wrote on a pull request.
-#[derive(Debug, Clone)]
-pub struct Feedback {
-    /// Stable key, `review:ID` or `comment:ID`.
-    pub key: String,
-    pub author: String,
-    pub at: String,
-    /// The requested change, or `None` when the item asks for nothing.
-    pub text: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct User {

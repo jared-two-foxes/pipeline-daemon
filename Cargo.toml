@@ -8,6 +8,7 @@ members = [
     "crates/delivery-adapter",
     "crates/pipeline-core",
     "crates/worker",
+    "crates/review-policy",
     "crates/daemon",
     "crates/api",
 ]
