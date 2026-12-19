@@ -431,7 +431,7 @@ The daemon saves up to 32 diagnostic events plus the outcome per attempt
 in the queue, atomically with the state transition. Requeueing retains them.
 Older attempts have no backfilled log. A daemon crash before that write
 leaves only an interruption record on recovery. Rebuild the worker image and
-host binaries together to enable stage and checkpoint reporting.
+host binaries together to enable [execution event reporting](docs/architecture/execution-events.md).
 
 Only known events and recognized failure descriptions are retained in the log.
 Messages inferred from worker output are hints. If the cause is unknown,

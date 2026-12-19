@@ -1,3 +1,5 @@
+use execution_protocol::event::{EventWriter, Producer};
+use pipeline_core::diagnostics::{Checkpoint, Observation, Stage};
 use crate::{
     capture, git, service_manifest::{self, PostgresSpec}, service_runtime::PostgresService,
     sha, Checked, Job,
@@ -118,6 +120,8 @@ pub fn execute(
     report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
     let Workload::DeliveryPipeline(input) = request.workload;
+    let events = EventWriter::new(request.dispatch_id.clone(), Producer::Supervisor);
+    let emit = |observation: Observation| events.emit(observation, std::io::stderr());
     let repository = request.workspace.repository.as_str();
     let base = request.workspace.base.as_str();
     let source = input.source.as_str();
@@ -175,10 +179,10 @@ pub fn execute(
         requirements,
         config,
     };
-    pipeline_core::diagnostics::Stage::Checkout.report();
+    emit(Observation::Stage(Stage::Checkout));
     prepare(&work, &remote, &mut job)?;
-    eprintln!("pipeline-checkpoint checkout prepared");
-    pipeline_core::diagnostics::Stage::Provisioning.report();
+    emit(Observation::Checkpoint(Checkpoint::CheckoutPrepared));
+    emit(Observation::Stage(Stage::Provisioning));
     let mut service_spec =
         service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
     let report_path = work.join(WORKER_FILE);
@@ -323,7 +327,7 @@ pub fn execute(
         _ => bail!("Inconsistent worker execution result ({status})"),
     };
     report.incident = Some(Incident::Verification);
-    pipeline_core::diagnostics::Stage::Verification.report();
+    emit(Observation::Stage(Stage::Verification));
     ensure!(
         checked.ticket == job.ticket
             && checked.branch == job.branch
@@ -344,6 +348,7 @@ pub fn execute(
         &remote,
         publish,
         &mut report.incident,
+        &emit,
     )?;
     report.incident = Some(Incident::Transport);
     export.persist(&result)?;
@@ -398,6 +403,7 @@ fn check_bundle(
     remote: &str,
     publish: bool,
     incident: &mut Option<Incident>,
+    emit: &dyn Fn(Observation),
 ) -> Result<()> {
     let staging = tempfile::tempdir()?;
     let directory = staging.path();
@@ -412,9 +418,9 @@ fn check_bundle(
         "Bundle head mismatch"
     );
     run(git(directory).args(["merge-base", "--is-ancestor", &job.baseline, &checked.head]))?;
-    eprintln!("pipeline-checkpoint bundle checked");
+    emit(Observation::Checkpoint(Checkpoint::BundleChecked));
     if publish {
-        pipeline_core::diagnostics::Stage::Publication.report();
+        emit(Observation::Stage(Stage::Publication));
         *incident = Some(Incident::Publication);
         publish_draft(directory, job, checked, remote, &reference)?;
     }

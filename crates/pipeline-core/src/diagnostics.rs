@@ -18,16 +18,56 @@ pub enum Stage {
     Publication,
 }
 
-impl Stage {
-    pub fn report(self) {
-        eprintln!("pipeline-stage {}", serde_json::to_string(&self).unwrap());
+/// The closed set of observations safe to project into attempt history.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observation {
+    Stage(Stage),
+    Checkpoint(Checkpoint),
+    TaskCommit(#[serde(deserialize_with = "commit")] String),
+}
+
+fn commit<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+    let value = String::deserialize(decoder)?;
+    if !crate::process::sha(&value) {
+        return Err(serde::de::Error::custom("invalid commit"));
     }
+    Ok(value)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checkpoint {
+    CheckoutPrepared,
+    ToolsReady,
+    DatabaseReady,
+    DesignPrepared,
+    ValidationPassed,
+    BundleChecked,
+}
+
+impl Checkpoint {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CheckoutPrepared => "checkout prepared",
+            Self::ToolsReady => "tools ready",
+            Self::DatabaseReady => "database ready",
+            Self::DesignPrepared => "design prepared",
+            Self::ValidationPassed => "validation passed",
+            Self::BundleChecked => "bundle checked",
+        }
+    }
+}
+
+impl Stage {
     fn advice(self) -> &'static str {
         match self {
             Self::Unknown => "Inspect the worker, Docker state and retained checkout",
             Self::Startup => "Check the worker executable, model and source credentials",
             Self::Checkout => "Check Git access, checkout lock and retained job configuration",
-            Self::Provisioning => "Check Docker, service startup, migrations and toolchain installation",
+            Self::Provisioning => {
+                "Check Docker, service startup, migrations and toolchain installation"
+            }
             Self::Planning => "Inspect the Scaffold design and planning output",
             Self::Execution => "Inspect the retained task receipt and working tree",
             Self::Verification => {
@@ -80,31 +120,16 @@ impl Trace {
         self.event(format!("Started {stage:?}"));
     }
 
-    pub fn observe(&mut self, line: &str) {
-        if let Some(value) = line.strip_prefix("pipeline-stage ") {
-            if let Ok(stage) = serde_json::from_str::<Stage>(value) {
-                self.start(stage);
-            }
-        } else if let Some(commit) = line.strip_prefix("pipeline-task-commit ") {
-            if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-                self.task_commit = Some(commit.into());
-            }
-        } else if let Some(value) = line.strip_prefix("pipeline-checkpoint ") {
-            if matches!(
-                value,
-                "checkout prepared"
-                    | "tools ready"
-                    | "database ready"
-                    | "design prepared"
-                    | "validation passed"
-                    | "bundle checked"
-            ) {
+    pub fn observe(&mut self, observation: Observation) {
+        match observation {
+            Observation::Stage(stage) => self.start(stage),
+            Observation::TaskCommit(commit) => self.task_commit = Some(commit),
+            Observation::Checkpoint(checkpoint) => {
+                let label = checkpoint.label();
                 self.cause = None;
-                self.checkpoint = Some(value.into());
-                self.event(value.into());
+                self.checkpoint = Some(label.into());
+                self.event(label.into());
             }
-        } else {
-            self.hint(line);
         }
     }
 
@@ -113,7 +138,10 @@ impl Trace {
         use Stage::*;
         let text = line.to_ascii_lowercase();
         let issue = if text.contains("operator decision missing from retained context") {
-            (Execution, "Pending operator decision was not recorded in a design or task receipt")
+            (
+                Execution,
+                "Pending operator decision was not recorded in a design or task receipt",
+            )
         } else if text.contains("set implementation_model") {
             (Startup, "The implementation model is missing")
         } else if text.contains("set linear_api_key") {
@@ -259,8 +287,8 @@ mod tests {
     #[test]
     fn migration_errors_are_provisioning_failures() {
         let mut trace = Trace::default();
-        trace.observe("pipeline-checkpoint tools ready");
-        trace.observe("Error: PostgreSQL migration timed out after 1s");
+        trace.observe(Observation::Checkpoint(Checkpoint::ToolsReady));
+        trace.hint("Error: PostgreSQL migration timed out after 1s");
         let attempt = trace.finish(1, State::Blocked, "exit status: 1", 1);
         assert_eq!(attempt.stage, Stage::Provisioning);
         assert!(attempt.reason.contains("migration timed out"));
@@ -269,8 +297,8 @@ mod tests {
     #[test]
     fn publication_does_not_inherit_a_resolved_test_failure() {
         let mut trace = Trace::default();
-        trace.observe("test result: FAILED");
-        trace.observe("pipeline-checkpoint bundle checked");
+        trace.hint("test result: FAILED");
+        trace.observe(Observation::Checkpoint(Checkpoint::BundleChecked));
         trace.start(Stage::Publication);
         let mut stdout = Trace::default();
         stdout.hint("Missing rustfmt");
@@ -285,7 +313,7 @@ mod tests {
         let mut trace = Trace::default();
         trace.hint("Missing rustfmt component");
         trace.hint("Independent review stopped at budget limit");
-        trace.observe("Delivery incomplete: HEAD is still at baseline");
+        trace.hint("Delivery incomplete: HEAD is still at baseline");
         let attempt = trace.finish(2, State::Blocked, "exit status: 1", 1);
         assert_eq!(attempt.stage, Stage::Provisioning);
         assert!(attempt.reason.contains("rustfmt"));

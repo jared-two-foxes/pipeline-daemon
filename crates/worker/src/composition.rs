@@ -2,7 +2,9 @@
 use crate::{capture, git, Job};
 use anyhow::{ensure, Context, Result};
 use delivery_adapter::{Checked, DeliveryPipeline};
+use execution_protocol::event::{EventWriter, Producer};
 use execution_protocol::{ExecutionOutcome, ExecutionResult, Incident};
+use pipeline_core::diagnostics::{Checkpoint, Observation};
 use pipeline_core::input::NeedsInput;
 use std::{fs, path::Path};
 use workload_protocol::{Outcome, Workspace};
@@ -49,7 +51,10 @@ pub(crate) fn execute(
             && job.requirements == delivery.requirements,
         "Execution request differs from retained workspace"
     );
+    let events = EventWriter::new(request.dispatch_id, Producer::Worker);
+    let emit = |observation: Observation| events.emit(observation, std::io::stderr());
     let adapter = DeliveryPipeline {
+        emit: &emit,
         design_model: &delivery.design_model,
         implementation_model: &delivery.implementation_model,
         input: delivery.input,
@@ -70,10 +75,10 @@ pub(crate) fn execute(
         let checkout = workspace.checkout;
         let installations = crate::tools::provision(tools, checkout)
             .context("Worker tool provisioning failed before workload")?;
-        eprintln!("pipeline-checkpoint tools ready");
+        emit(Observation::Checkpoint(Checkpoint::ToolsReady));
         if let Some(spec) = migrations {
             crate::migrations::provision(checkout, &spec)?;
-            eprintln!("pipeline-checkpoint database ready");
+            emit(Observation::Checkpoint(Checkpoint::DatabaseReady));
         }
         report.incident = Some(Incident::Invocation);
         report.outcome = ExecutionOutcome::Unknown;

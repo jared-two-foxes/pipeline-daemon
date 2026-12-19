@@ -27,9 +27,15 @@ fn diagnostic_history_survives_restart_requeue_and_answer() {
         &worker,
         r#"#!/bin/sh
 id=$(python3 -c 'import sys,json; print(json.load(sys.stdin)["dispatch_id"])')
-echo 'pipeline-stage "execution"' >&2
-echo 'pipeline-checkpoint design prepared' >&2
-echo 'pipeline-task-commit 1234567890123456789012345678901234567890' >&2
+event() {
+  printf 'pipeline-event {"version":"1","dispatch_id":"%s","producer":"worker","sequence":%s,"observation":%s}\n' "$id" "$1" "$2" >&2
+}
+event 1 '{"stage":"execution"}'
+event 2 '{"checkpoint":"design_prepared"}'
+event 3 '{"task_commit":"1234567890123456789012345678901234567890"}'
+event 2 '{"checkpoint":"bundle_checked"}'
+event 4 '{"task_commit":"fake-secret"}'
+echo 'pipeline-checkpoint bundle checked' >&2
 if test -f retry; then
   echo '{"version":"1","dispatch_id":"'"$id"'","outcome":{"reported":{"type":"needs_input","data":"Which tenant?"}},"cleanup":"complete"}' > "$PIPELINE_EXECUTION_RESULT"
   exit 75
@@ -38,7 +44,7 @@ touch retry
 head -c 200000 /dev/zero
 echo
 echo 'Independent review stopped at its budget limit. Bearer fake-secret'
-echo 'pipeline-stage "verification"' >&2
+event 4 '{"stage":"verification"}'
 echo 'Delivery incomplete: HEAD is still at baseline' >&2
 echo 'Error: docker exited with exit status: 1 password=fake-secret' >&2
 exit 1

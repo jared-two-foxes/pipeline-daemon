@@ -1,4 +1,5 @@
 use crate::decisions::Decisions;
+use pipeline_core::diagnostics::{Checkpoint, Observation, Stage};
 mod decisions;
 use anyhow::{ensure, Context, Result};
 use pipeline_core::process::{capture, git, sha};
@@ -105,7 +106,7 @@ fn run_pi(command: &mut Command, model: &str, prompt: &str) -> Result<()> {
 
 // Best effort only. Reading progress must never replace the original failure
 // or grant permission to publish a commit.
-fn report_checkpoint(checkout: &Path, job: &DeliveryJob) {
+fn report_checkpoint(checkout: &Path, job: &DeliveryJob, emit: &dyn Fn(Observation)) {
     if let Ok(commit) = capture(
         Command::new("node")
             .args([
@@ -118,7 +119,7 @@ fn report_checkpoint(checkout: &Path, job: &DeliveryJob) {
             .current_dir(checkout),
     ) {
         if sha(&commit) {
-            eprintln!("pipeline-task-commit {commit}");
+            emit(Observation::TaskCommit(commit));
         }
     }
 }
@@ -152,6 +153,7 @@ pub struct DeliveryJob {
 }
 
 pub struct DeliveryPipeline<'a> {
+    pub emit: &'a dyn Fn(Observation),
     pub design_model: &'a str,
     pub implementation_model: &'a str,
     pub input: pipeline_core::delivery::DeliveryInput,
@@ -178,6 +180,7 @@ impl Workload for DeliveryPipeline<'_> {
 impl DeliveryPipeline<'_> {
     fn deliver(self, workspace: Workspace<'_>) -> Result<Checked> {
         let Self {
+            emit,
             design_model,
             implementation_model,
             input,
@@ -198,7 +201,7 @@ impl DeliveryPipeline<'_> {
             .arg(agent.path()))?;
         std::env::set_var("PI_CODING_AGENT_DIR", agent.path());
 
-        pipeline_core::diagnostics::Stage::Planning.report();
+        emit(Observation::Stage(Stage::Planning));
         let answer = input.answer;
         let review = input.feedback;
         let notes = notes(
@@ -249,7 +252,7 @@ impl DeliveryPipeline<'_> {
         let Some(feature) = feature else {
             anyhow::bail!("No prepared Scaffold feature. Inspect the worker output.");
         };
-        eprintln!("pipeline-checkpoint design prepared");
+        emit(Observation::Checkpoint(Checkpoint::DesignPrepared));
         // A revision always runs the skill: validation from before the new commits no longer applies.
         if !decisions.0.pending.is_empty()
             || review.is_some()
@@ -257,7 +260,7 @@ impl DeliveryPipeline<'_> {
                 .validation
                 .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
         {
-            pipeline_core::diagnostics::Stage::Execution.report();
+            emit(Observation::Stage(Stage::Execution));
             let delivery = run_skill_or_ask(
                 checkout,
                 &job,
@@ -266,7 +269,7 @@ impl DeliveryPipeline<'_> {
                 "Implement the prepared Scaffold feature and run final feature checks.",
                 &decisions.prompt(&notes)?,
             );
-            report_checkpoint(checkout, &job);
+            report_checkpoint(checkout, &job, emit);
             let acknowledged = decisions.reconcile(checkout, &job);
             delivery?;
             acknowledged?;
@@ -275,9 +278,9 @@ impl DeliveryPipeline<'_> {
                 "Operator decision missing from retained context"
             );
         } else {
-            report_checkpoint(checkout, &job);
+            report_checkpoint(checkout, &job, emit);
         }
-        pipeline_core::diagnostics::Stage::Verification.report();
+        emit(Observation::Stage(Stage::Verification));
         let checked: Checked = serde_json::from_str(&capture(
             Command::new("node")
                 .args([
@@ -289,7 +292,7 @@ impl DeliveryPipeline<'_> {
                 ])
                 .current_dir(checkout),
         )?)?;
-        eprintln!("pipeline-checkpoint validation passed");
+        emit(Observation::Checkpoint(Checkpoint::ValidationPassed));
         let reference = format!("refs/heads/{}", job.branch);
         let pending = work.join("checked.bundle.tmp");
         run(git(checkout)
