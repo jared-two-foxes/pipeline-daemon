@@ -6,6 +6,7 @@ use crate::diagnostics::{Attempt, Trace};
 use crate::feedback::{render, FeedbackItem, MAX_FEEDBACK_BYTES};
 use crate::validate::{validate_base, validate_inputs};
 use anyhow::{bail, ensure, Context, Result};
+pub use notification_delivery::{Event, EventKind};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -81,41 +82,6 @@ pub struct Job {
 
 fn default_source() -> String {
     crate::source::DEFAULT_SOURCE.into()
-}
-
-/// Something an operator may need to know about. Events form an outbox: they are kept
-/// until a sink delivers them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    /// The model needs an answer.
-    NeedsInput,
-    /// The job failed and needs an operator to inspect it.
-    Blocked,
-    /// A draft PR is open for the ticket.
-    PullRequestOpened,
-    /// The job is finished.
-    Finished,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Event {
-    pub id: u64,
-    pub job_id: u64,
-    pub kind: EventKind,
-    pub ticket: String,
-    pub repository: String,
-    pub pull_number: Option<u64>,
-    pub detail: String,
-    /// Failed delivery attempts, used for backoff.
-    #[serde(default)]
-    pub attempts: u32,
-    /// Unix seconds before which delivery is not retried.
-    #[serde(default)]
-    pub next_attempt: u64,
-    /// Whether a sink has accepted the event. Delivered events stay in the log for the feed.
-    #[serde(default)]
-    pub delivered: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -354,6 +320,26 @@ impl std::fmt::Display for FeedbackError {
 }
 
 impl std::error::Error for FeedbackError {}
+
+impl notification_delivery::Outbox for Queue {
+    fn due(&self, now: u64) -> Result<Vec<Event>> {
+        self.due_events(now)
+    }
+
+    fn record(&self, id: u64, outcome: notification_delivery::Delivery) -> Result<()> {
+        match outcome {
+            notification_delivery::Delivery::Accepted => self.mark_delivered(id),
+            notification_delivery::Delivery::FailedAt(now) => self.mark_failed(id, now),
+        }
+    }
+
+    fn dismiss_pending(&self) -> Result<()> {
+        if self.access(false, |jobs| Ok(jobs.events.iter().any(|event| !event.delivered)))? {
+            self.discard_events()?;
+        }
+        Ok(())
+    }
+}
 
 impl Queue {
     /// Opens the queue named by `PIPELINE_DAEMON_STATE`, creating it if needed.
@@ -665,9 +651,7 @@ impl Queue {
     pub fn mark_failed(&self, id: u64, now: u64) -> Result<()> {
         self.access(true, |jobs| {
             if let Some(event) = jobs.events.iter_mut().find(|event| event.id == id) {
-                event.attempts = event.attempts.saturating_add(1);
-                let delay = (5u64 << event.attempts.min(6)).min(300);
-                event.next_attempt = now + delay;
+                event.schedule_retry(now);
             }
             Ok(())
         })
@@ -1048,6 +1032,50 @@ mod control_surface_tests {
     }
 
     #[test]
+    fn slow_failure_retries_from_failure_time_and_does_not_delay_other_events() {
+        use notification_delivery::{deliver_at, Sink};
+        use std::cell::Cell;
+
+        struct SlowSink(Cell<u64>);
+        impl Sink for SlowSink {
+            fn send(&self, event: &Event) -> Result<()> {
+                if event.detail == "first" && event.attempts == 0 {
+                    self.0.set(120);
+                    bail!("unavailable");
+                }
+                Ok(())
+            }
+        }
+
+        let (directory, queue) = queue_with(State::Blocked);
+        emit_blocked(&queue, "first");
+        emit_blocked(&queue, "second");
+        let sink = SlowSink(Cell::new(100));
+        deliver_at(&queue, Some(&sink), || sink.0.get()).unwrap();
+
+        let reopened = Queue { directory: directory.path().to_path_buf() };
+        let events = reopened.events_after(0, 10).unwrap();
+        assert_eq!(events[0].attempts, 1);
+        assert_eq!(events[0].next_attempt, 130);
+        assert!(events[1].delivered);
+        assert!(reopened.due_events(129).unwrap().is_empty());
+        deliver_at(&reopened, Some(&sink), || 130).unwrap();
+        assert!(reopened.due_events(u64::MAX).unwrap().is_empty());
+        assert!(reopened.events_after(0, 10).unwrap()[0].delivered);
+    }
+
+    #[test]
+    fn retry_delay_caps_at_five_minutes() {
+        let (_directory, queue) = queue_with(State::Blocked);
+        emit_blocked(&queue, "stuck");
+        let mut event = queue.due_events(0).unwrap().remove(0);
+        for delay in [10, 20, 40, 80, 160, 300, 300] {
+            event.schedule_retry(100);
+            assert_eq!(event.next_attempt, 100 + delay);
+        }
+    }
+
+    #[test]
     fn delivered_events_stay_in_the_feed_with_a_cursor() {
         let (_directory, queue) = queue_with(State::Blocked);
         emit_blocked(&queue, "stuck");
@@ -1064,7 +1092,8 @@ mod control_surface_tests {
     fn discarded_events_remain_in_the_feed() {
         let (_directory, queue) = queue_with(State::Blocked);
         emit_blocked(&queue, "stuck");
-        queue.discard_events().unwrap();
+        queue.mark_failed(1, 100).unwrap();
+        notification_delivery::deliver_at(&queue, None, || 101).unwrap();
         assert!(queue.due_events(u64::MAX).unwrap().is_empty());
         assert_eq!(queue.events_after(0, 10).unwrap().len(), 1);
     }
