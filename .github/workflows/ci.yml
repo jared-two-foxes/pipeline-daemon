@@ -28,6 +28,11 @@ jobs:
         run: node --test worker/delivery-ready.test.mjs
       - name: Check workload dependency direction
         run: |
+          policy=$(cargo tree --locked -p review-policy --edges normal,build --prefix none)
+          if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$policy"; then
+            echo "Review policy must remain independent of queue and execution code"
+            exit 1
+          fi
           host=$(cargo tree --locked -p execution-host --edges normal,build --prefix none)
           adapter=$(cargo tree --locked -p delivery-adapter --edges normal,build --prefix none)
           client=$(cargo tree --locked -p execution-client --edges normal,build --prefix none)

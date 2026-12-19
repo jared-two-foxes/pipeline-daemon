@@ -13,8 +13,8 @@ use pipeline_core::{
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
 };
+use review_policy::{Decision, Poll};
 use std::{
-    collections::HashMap,
     env,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -123,22 +123,29 @@ fn poll_reviews(queue: &Queue, limit: u64) -> Result<()> {
     if jobs.is_empty() {
         return Ok(());
     }
-    let me = github::current_login()?;
-    let mut write_access: HashMap<String, bool> = HashMap::new();
+    let mut poll = Poll::new(github::current_login()?);
     for job in jobs {
-        if let Err(error) = review_job(queue, &job, limit, &me, &mut write_access) {
+        if let Err(error) = review_job(queue, &job, limit, &mut poll) {
             eprintln!("Job {}: checking the pull request failed: {error:#}", job.id);
         }
     }
     Ok(())
 }
 
+fn assess_reviews(poll: &mut Poll, job: &Job, number: u64) -> Result<Vec<review_policy::Assessment>> {
+    poll.assess(
+        &job.repository,
+        &job.handled_reviews,
+        github::feedback(&job.repository, number)?,
+        github::has_write_access,
+    )
+}
+
 fn review_job(
     queue: &Queue,
     job: &Job,
     limit: u64,
-    me: &str,
-    write_access: &mut HashMap<String, bool>,
+    poll: &mut Poll,
 ) -> Result<()> {
     let Some(number) = job.pull_number else { return Ok(()) };
     let pull = github::pull_request(&job.repository, number)?;
@@ -151,33 +158,20 @@ fn review_job(
 
     let mut handled = Vec::new();
     let mut items = Vec::new();
-    for item in github::feedback(&job.repository, number)? {
-        if job.handled_reviews.contains(&item.key) || handled.contains(&item.key) {
+    for item in assess_reviews(poll, job, number)? {
+        if item.decision == Decision::Handled {
             continue;
         }
-        handled.push(item.key.clone());
-        // The daemon's own comments and items that request nothing never start a revision.
-        let Some(text) = item.text.as_deref() else { continue };
-        if item.author == me {
-            continue;
-        }
-        let allowed = match write_access.get(&item.author) {
-            Some(allowed) => *allowed,
-            None => {
-                let allowed = github::has_write_access(&job.repository, &item.author)?;
-                write_access.insert(item.author.clone(), allowed);
-                allowed
-            }
-        };
-        if allowed {
+        if let Decision::Request(text) = item.decision {
             items.push(FeedbackItem {
                 key: format!("github:{}", item.key),
                 source: "github".into(),
-                author: item.author.clone(),
-                at: item.at.to_string(),
-                text: text.to_owned(),
+                author: item.author,
+                at: item.at,
+                text,
             });
         }
+        handled.push(item.key);
     }
     queue.apply_feedback(job.id, &handled, items, limit)
 }
@@ -292,26 +286,15 @@ fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
     } else {
         println!("Pending feedback:\n{}", render(&job.feedback));
     }
-    let me = github::current_login()?;
-    let mut write_access: HashMap<String, bool> = HashMap::new();
+    let mut poll = Poll::new(github::current_login()?);
     println!("Pull request items:");
-    for item in github::feedback(&job.repository, number)? {
-        let status = if job.handled_reviews.contains(&item.key) {
-            "handled"
-        } else if item.author == me {
-            "ignored (daemon's own comment)"
-        } else if item.text.is_none() {
-            "ignored (requests no change)"
-        } else {
-            let allowed = match write_access.get(&item.author) {
-                Some(allowed) => *allowed,
-                None => {
-                    let allowed = github::has_write_access(&job.repository, &item.author)?;
-                    write_access.insert(item.author.clone(), allowed);
-                    allowed
-                }
-            };
-            if allowed { "pending" } else { "ignored (no write access)" }
+    for item in assess_reviews(&mut poll, &job, number)? {
+        let status = match item.decision {
+            Decision::Handled => "handled",
+            Decision::OwnComment => "ignored (daemon's own comment)",
+            Decision::NoChange => "ignored (requests no change)",
+            Decision::NoWriteAccess => "ignored (no write access)",
+            Decision::Request(_) => "pending",
         };
         println!("  {} @{} {}: {status}", item.key, item.author, item.at);
     }

@@ -445,8 +445,8 @@ After a ticket run succeeds, the daemon looks for a pull request from
 The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
 default) using the host's `gh` login.
 
-Review feedback starts a revision. Only changes requested in a review, and inline
-review comments, from users with write access start one. The daemon's own
+The [review policy](docs/architecture/review-policy.md) checks write access separately for each repository. Only change requests and inline
+review comments from eligible authors start a revision. The daemon's own
 comments are ignored. The revision run pushes a fast-forward commit to the PR
 branch and returns the job to `awaiting_review`. Reviewers may push commits too.
 If the branch has diverged from the last checked commit, the job blocks. Each job
