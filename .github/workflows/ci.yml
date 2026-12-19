@@ -28,6 +28,15 @@ jobs:
         run: node --test worker/delivery-ready.test.mjs
       - name: Check workload dependency direction
         run: |
+          artifacts=$(cargo tree --locked -p publisher -p artifact-store -p artifact-protocol --edges normal,build --prefix none)
+          store=$(cargo tree --locked -p artifact-store --edges normal,build --prefix none)
+          contracts=$(cargo tree --locked -p artifact-protocol -p execution-client -p pipeline-core --edges normal,build --prefix none)
+          if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$artifacts" ||
+             grep -Eq '^(publisher |publication-target )' <<< "$store" ||
+             grep -Eq '^(publisher |artifact-store )' <<< "$contracts"; then
+            echo "Artifact contracts, storage and publication must remain independent of orchestration"
+            exit 1
+          fi
           sources=$(cargo tree --locked -p work-source --edges normal,build --prefix none)
           if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$sources"; then
             echo "Work source providers must remain independent of queue and execution"

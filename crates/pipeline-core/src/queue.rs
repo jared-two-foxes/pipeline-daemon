@@ -42,6 +42,14 @@ pub enum JobKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobOutput {
+    pub artifact: artifact_protocol::ArtifactRef,
+    pub publish: bool,
+    pub pending: bool,
+    pub receipt: Option<artifact_protocol::PublicationReceipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
     pub repository: String,
@@ -57,6 +65,8 @@ pub struct Job {
     pub config: Option<crate::config::Config>,
     pub state: State,
     pub attempts: u64,
+    #[serde(default)]
+    pub outputs: Vec<JobOutput>,
     #[serde(default)]
     pub attempt_history: Vec<Attempt>,
     pub detail: Option<String>,
@@ -196,6 +206,7 @@ pub struct JobStatus {
     pub decision_count: usize,
     pub pending_input: Option<u64>,
     pub pending_decision_ids: Vec<u64>,
+    pub outputs: Vec<JobOutput>,
     pub last_attempt: Option<Attempt>,
 }
 
@@ -213,6 +224,7 @@ impl From<&Job> for JobStatus {
             decision_count: job.decisions.len(),
             pending_input: job.requested().map(|d| d.id),
             pending_decision_ids: job.pending_ids(),
+            outputs: job.outputs.clone(),
             last_attempt: job.attempt_history.last().cloned(),
             detail: job.detail.clone(),
             pull_number: job.pull_number,
@@ -432,6 +444,7 @@ impl Queue {
                 config,
                 state: State::Queued,
                 attempts: 0,
+                outputs: Vec::new(),
                 attempt_history: Vec::new(),
                 detail: None,
                 legacy_answer: None,
@@ -542,11 +555,18 @@ impl Queue {
                 .collect();
             for job in state.jobs.iter_mut().filter(|job| job.state == State::Running) {
                 job.state = State::Blocked;
-                job.attempt_history.push(Trace::default().finish(job.attempts, State::Blocked, "daemon interrupted during dispatch, stage unknown", job.id));
-                job.detail = Some("Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing.".into());
+                let mut trace = Trace::default();
+                let reason = if job.outputs.last().is_some_and(|o| o.pending) {
+                    trace.start(crate::diagnostics::Stage::Publication);
+                    "Daemon interrupted after artifact capture. Requeue to resume from the verified artifact."
+                } else {
+                    "Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing."
+                };
+                job.attempt_history.push(trace.finish(job.attempts, State::Blocked, reason, job.id));
+                job.detail = Some(reason.into());
             }
             for id in interrupted {
-                emit(state, id, EventKind::Blocked, "Daemon interrupted during dispatch.".into());
+                emit(state, id, EventKind::Blocked, "Daemon interrupted. Inspect job status before requeueing.".into());
             }
             Ok(())
         })
@@ -595,14 +615,30 @@ impl Queue {
         })
     }
 
+    /// Persist the handoff before any remote mutation. Requeues resume this output.
+    pub fn save_output(&self, job: &mut Job, artifact: artifact_protocol::ArtifactRef, publish: bool) -> Result<()> {
+        let output = JobOutput { artifact, publish, pending: true, receipt: None };
+        self.access(true, |jobs| {
+            let entry = jobs.jobs.iter_mut().find(|j| j.id == job.id).context("Unknown job")?;
+            ensure!(entry.state == State::Running && entry.attempts == job.attempts
+                && entry.pending_ids().is_empty() && !entry.outputs.last().is_some_and(|o| o.pending),
+                "Stale or unacknowledged execution output");
+            entry.outputs.push(output.clone());
+            Ok(())
+        })?;
+        job.outputs.push(output);
+        Ok(())
+    }
+
     /// Records the result of a dispatched job. The job must still be running.
     pub fn record_outcome(&self, id: u64, state: State, detail: String, pull_number: Option<u64>) -> Result<()> {
-        self.record_attempt(id, state, detail, pull_number, Trace::default()).map(drop)
+        self.record_attempt(id, state, detail, pull_number, None, Trace::default()).map(drop)
     }
 
     /// Commit the log and outcome together and return the same detail shown by status.
     pub fn record_attempt(
-        &self, id: u64, state: State, detail: String, pull_number: Option<u64>, trace: Trace,
+        &self, id: u64, state: State, detail: String, pull_number: Option<u64>,
+        receipt: Option<artifact_protocol::PublicationReceipt>, trace: Trace,
     ) -> Result<String> {
         self.access(true, |jobs| {
             let entry = jobs.jobs.iter_mut().find(|entry| entry.id == id)
@@ -618,6 +654,15 @@ impl Queue {
             }
             // Feedback is delivered once the run succeeds and the job waits for review again.
             if matches!(state, State::AwaitingReview | State::Done) {
+                if let Some(output) = entry.outputs.last_mut().filter(|o| o.pending) {
+                    ensure!(output.publish == receipt.is_some(), "Publication receipt required");
+                    if let Some(r) = &receipt {
+                        ensure!(r.artifact_id == output.artifact.id && r.head == output.artifact.head
+                            && Some(r.number) == pull_number, "Publication receipt mismatch");
+                    }
+                    output.receipt = receipt;
+                    output.pending = false;
+                }
                 entry.feedback.clear();
                 entry.kind = JobKind::Ticket;
             }
@@ -769,6 +814,7 @@ mod tests {
             config: None,
             state,
             attempts: 1,
+            outputs: Vec::new(),
             attempt_history: Vec::new(),
             detail: Some("Which branch?".into()),
             legacy_answer: answer.map(str::to_owned),
@@ -1040,6 +1086,30 @@ mod control_surface_tests {
             Ok(())
         }).unwrap();
         (directory, queue)
+    }
+
+    #[test]
+    fn pending_output_survives_interruption_and_requires_matching_receipt() {
+        let (_directory, queue) = queue_with(State::Queued);
+        let mut first = queue.claim().unwrap().unwrap();
+        let artifact = artifact_protocol::ArtifactRef {
+            id: "a".repeat(64), dispatch_id: "d".repeat(32), head: "b".repeat(40),
+        };
+        queue.save_output(&mut first, artifact.clone(), true).unwrap();
+        queue.recover_interrupted().unwrap();
+        queue.requeue(first.id).unwrap();
+        let mut retry = queue.claim().unwrap().unwrap();
+        assert!(queue.save_output(&mut first, artifact.clone(), true).is_err());
+        assert!(queue.save_output(&mut retry, artifact.clone(), true).is_err());
+        assert!(queue.record_outcome(first.id, State::Done, "done".into(), None).is_err());
+        let receipt = artifact_protocol::PublicationReceipt {
+            artifact_id: artifact.id.clone(), number: 7, url: "url".into(), head: "c".repeat(40),
+        };
+        assert!(queue.record_attempt(first.id, State::Done, "done".into(), Some(7),
+            Some(receipt), Trace::default()).is_err());
+        let status = queue.statuses(Some(first.id)).unwrap();
+        assert!(status[0].outputs[0].pending);
+        assert_eq!(status[0].outputs[0].artifact, artifact);
     }
 
     #[test]

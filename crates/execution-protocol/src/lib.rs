@@ -72,6 +72,8 @@ pub struct ExecutionResult<T> {
     pub dispatch_id: Option<DispatchId>,
     pub version: Version,
     pub outcome: ExecutionOutcome<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<artifact_protocol::ArtifactRef>,
     pub incident: Option<Incident>,
     pub cleanup: Cleanup,
 }
@@ -81,6 +83,7 @@ impl<T> Default for ExecutionResult<T> {
         Self {
             version: Version::V1,
             dispatch_id: None,
+            artifact: None,
             outcome: ExecutionOutcome::NotStarted,
             incident: Some(Incident::Preparation),
             cleanup: Cleanup::Pending,

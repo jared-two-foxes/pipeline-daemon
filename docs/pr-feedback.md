@@ -108,8 +108,8 @@ one already built.
 1. **Done.** Queue schema: `kind`, `awaiting_review`, revision counter, last-seen review ID.
    The daemon finds a ticket's PR after a successful run and polls it for merge or close
    (`PIPELINE_REVIEW_POLL_MS`, default 60 s). `revising` is added with phase 3.
-2. **Done.** Daemon dispatch publishes a draft PR for each successful ticket run
-   (`--publish`). `PIPELINE_PUBLISH=0` turns this off.
+2. **Done.** The daemon requests a draft PR after saving the verified artifact.
+   `PIPELINE_PUBLISH=0` turns this off for new outputs.
 3. **Done.** Review polling and revision runs, with the round limit and the
    fast-forward check. Implementation differences from the design above:
    - A revision is a state change on the same job (`queued` with `kind: revision`),

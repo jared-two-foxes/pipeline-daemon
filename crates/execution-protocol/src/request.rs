@@ -7,6 +7,12 @@ use std::io::{self, Read};
 #[serde(try_from = "String")]
 pub struct DispatchId(String);
 
+impl DispatchId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for DispatchId {
     type Error = &'static str;
     fn try_from(id: String) -> Result<Self, Self::Error> {

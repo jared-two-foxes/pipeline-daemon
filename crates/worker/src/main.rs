@@ -75,14 +75,9 @@ fn run_cli(report: &mut ExecutionResult<Checked>) -> Result<()> {
             report.dispatch_id = Some(request.dispatch_id.clone());
             composition::execute(std::path::Path::new("/job"), request, report)
         }
-        [mode, rest @ ..] if mode == "dispatch" => {
-            let publish = match rest {
-                [] => false,
-                [arg] if arg == "--publish" => true,
-                _ => bail!("Invalid dispatch arguments"),
-            };
+        [mode] if mode == "dispatch" => {
             let request = request::Submitted::read(std::io::stdin().lock())?;
-            run_submission(request, None, publish, report)
+            run_submission(request, None, false, report)
         }
         [mode, repository, base, ticket, rest @ ..] if mode == "run" => {
             let mut source = pipeline_core::source::DEFAULT_SOURCE;

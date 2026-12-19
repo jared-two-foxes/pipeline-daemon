@@ -1,0 +1,11 @@
+[package]
+name = "publisher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+publication-target = { path = "../publication-target" }
+artifact-store = { path = "../artifact-store" }
+artifact-protocol = { path = "../artifact-protocol" }
+anyhow = "1"
