@@ -1,6 +1,6 @@
 use crate::{capture, DeliveryJob};
 use anyhow::Result;
-use pipeline_core::decisions::{Dispatch, ACK_PREFIX};
+use pipeline_core::decisions::Dispatch;
 use std::{path::Path, process::Command};
 
 pub(crate) struct Decisions(pub Dispatch);
@@ -8,7 +8,12 @@ pub(crate) struct Decisions(pub Dispatch);
 impl Decisions {
     // Reconcile before prompting too, in case a previous process died between
     // persisting context and notifying the daemon.
-    pub(crate) fn reconcile(&mut self, checkout: &Path, job: &DeliveryJob) -> Result<()> {
+    pub(crate) fn reconcile(
+        &mut self,
+        checkout: &Path,
+        job: &DeliveryJob,
+        retained_input: &dyn Fn(u64),
+    ) -> Result<()> {
         if self.0.pending.is_empty() {
             return Ok(());
         }
@@ -24,10 +29,7 @@ impl Decisions {
                 .args(self.0.pending.iter().map(|d| &d.reference))
                 .current_dir(checkout),
         )?)?;
-        let nonce = self.0.nonce.clone();
-        self.acknowledge(&retained, |id| {
-            eprintln!("\n{ACK_PREFIX}{nonce} {id}");
-        });
+        self.acknowledge(&retained, retained_input);
         Ok(())
     }
 

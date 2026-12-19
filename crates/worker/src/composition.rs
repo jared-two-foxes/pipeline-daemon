@@ -14,7 +14,7 @@ pub(crate) fn execute(
     request: crate::request::Prepared,
     report: &mut ExecutionResult<Checked>,
 ) -> Result<()> {
-    let pipeline_core::delivery::Workload::DeliveryPipeline(delivery) = request.workload;
+    let pipeline_core::delivery::Workload::DeliveryPipeline(mut delivery) = request.workload;
     delivery.input.validate(&request.workspace.repository)?;
     let crate::request::Environment { tools, migrations } = request.environment;
     if !tools.is_empty() {
@@ -51,9 +51,20 @@ pub(crate) fn execute(
             && job.requirements == delivery.requirements,
         "Execution request differs from retained workspace"
     );
-    let events = EventWriter::new(request.dispatch_id, Producer::Worker);
+    let events = EventWriter::new(request.dispatch_id.clone(), Producer::Worker);
     let emit = |observation: Observation| events.emit(observation, std::io::stderr());
+    let nonce = std::mem::take(&mut delivery.input.decisions.nonce);
+    let receipts = execution_protocol::receipt::Receipts {
+        dispatch_id: &request.dispatch_id,
+        nonce: &nonce,
+    };
+    let retained_input = |id| {
+        if let Err(error) = receipts.send(id, std::io::stderr()) {
+            eprintln!("Sending input receipt failed: {error}");
+        }
+    };
     let adapter = DeliveryPipeline {
+        retained_input: &retained_input,
         emit: &emit,
         design_model: &delivery.design_model,
         implementation_model: &delivery.implementation_model,
@@ -118,6 +129,7 @@ exit 1"#,
                 (
                     "node",
                     r#"case "$2" in
+decisions) printf '["%s"]\n' "$6" ;;
 state) cat ../state.json ;;
 verify) cat ../verified.json ;;
 last-checkpoint) git rev-parse HEAD ;;
@@ -129,7 +141,7 @@ esac"#,
                 fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n"))?;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
             }
-            let status = Command::new(env::current_exe()?)
+            let output = Command::new(env::current_exe()?)
                 .args([
                     "--exact",
                     "composition::tests::composed_worker_pauses_then_exports_verified_bundle",
@@ -140,8 +152,19 @@ esac"#,
                     format!("{}:{}", dir.path().display(), env::var("PATH")?),
                 )
                 .current_dir(dir.path())
-                .status()?;
-            assert!(status.success());
+                .output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let id = "a".repeat(32).try_into().unwrap();
+            let receipts = execution_protocol::receipt::Receipts {
+                dispatch_id: &id,
+                nonce: &"b".repeat(32),
+            };
+            let ids: Vec<_> = stderr
+                .lines()
+                .filter_map(|line| receipts.verify(line, &[7]))
+                .collect();
+            assert_eq!(ids, [7], "{stderr}");
             assert!(dir.path().join("checked.bundle").is_file());
             return Ok(());
         }
@@ -173,13 +196,13 @@ esac"#,
             .to_string(),
         )?;
         fs::write("state.json", "null")?;
-        let invoke = |report: &mut ExecutionResult<Checked>| {
+        let invoke = |report: &mut ExecutionResult<Checked>, decisions: serde_json::Value| {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version":"1","dispatch_id":"a".repeat(32),
                 "workspace":{"repository":"owner/repo","base":"main"},
                 "policy":{"timeout_seconds":3600},"environment":{"tools":{}},
                 "workload":{"delivery_pipeline":{
-                    "input":{"ticket":"SA-1","source":"linear","decisions":{"pending":[],"nonce":""}},
+                    "input":{"ticket":"SA-1","source":"linear","decisions":decisions},
                     "branch":"feature","baseline":baseline,
                     "design_model":"design","implementation_model":"implementation"
                 }}
@@ -187,7 +210,9 @@ esac"#,
             execute(&work, crate::request::Prepared::read(&bytes[..])?, report)
         };
         let mut report = ExecutionResult::default();
-        let question = invoke(&mut report).unwrap_err().downcast::<NeedsInput>()?;
+        let question = invoke(&mut report, serde_json::json!({"pending":[],"nonce":""}))
+            .unwrap_err()
+            .downcast::<NeedsInput>()?;
         assert_eq!(question.0, "Which fixtures?");
         assert!(matches!(
             report.outcome,
@@ -212,7 +237,13 @@ esac"#,
         });
         fs::write("verified.json", verified.to_string())?;
         let mut report = ExecutionResult::default();
-        invoke(&mut report)?;
+        invoke(
+            &mut report,
+            serde_json::json!({
+                "pending":[{"id":7,"reference":"c".repeat(32),"answer":"Use one tenant"}],
+                "nonce":"b".repeat(32)
+            }),
+        )?;
         let ExecutionOutcome::Reported(Outcome::Completed(checked)) = report.outcome else {
             panic!("expected checked result");
         };

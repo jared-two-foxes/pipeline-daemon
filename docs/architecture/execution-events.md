@@ -33,5 +33,5 @@ can still supply recognized failure hints.
 
 Dispatch IDs correlate output but cannot authenticate a process sharing stderr.
 Events are advisory. Losing all events must leave the job outcome unchanged.
-The execution result carries the verdict and a separate decision acknowledgement
+The execution result carries the verdict and a separate [input receipt](input-receipts.md)
 confirms consumption of operator input. Neither can be synthesized from progress.

@@ -1,5 +1,6 @@
 //! One structured result per invocation. Processes use private, fresh paths.
 pub mod event;
+pub mod receipt;
 mod request;
 pub use request::{DispatchId, ExecutionPolicy, ExecutionRequest, WorkspaceSpec};
 use serde::{Deserialize, Serialize};

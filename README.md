@@ -383,7 +383,7 @@ The daemon sends the [execution request](docs/architecture/execution-request.md)
 checks the current Scaffold design and recorded task contexts before prompting
 and after each skill. Delivery records the decision reference alongside a
 summary of its effect. Continuations use structured `contextUpdates`.
-The worker acknowledges each retained reference individually. The daemon
+The worker sends an [input receipt](docs/architecture/input-receipts.md) for each retained reference. The daemon
 immediately records `consumed_at_attempt` and stops sending that answer, even
 if later checks fail. Acknowledgement confirms the presence of a tagged
 summary. It cannot establish semantic correctness or authorize publication.
