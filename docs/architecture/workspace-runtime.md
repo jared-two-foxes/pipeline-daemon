@@ -31,7 +31,10 @@ generated PostgreSQL container and network names before startup. Credentials
 remain outside this record. The supervisor supplies the image, deadline,
 environment policy and prepared input. A runtime accepts one launch.
 
-On exit the supervisor checks dispatch ownership. The runtime confirms the
+As soon as the worker exits, the supervisor checks dispatch ownership and
+releases the runtime before bundle verification or standalone publication.
+The workspace stays locked through artifact capture and result export.
+Early returns also trigger cleanup. The runtime confirms the
 worker has stopped before removing the database and network. An attached
 auto-remove worker returning success or the pause code confirms exit. Other
 exits require Docker removal or confirmed absence by full container ID.
