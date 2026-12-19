@@ -264,6 +264,7 @@ impl Trace {
                 "Worker requested a decision".into(),
                 Some(format!("pipeline-daemon answer {id} TEXT")),
             ),
+            State::Cancelled | State::Queued => (detail.to_owned(), None),
             _ => ("Worker completed".into(), None),
         };
         self.log.push(format!("Finished {outcome:?}"));

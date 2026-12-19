@@ -1,0 +1,16 @@
+[package]
+name = "local-execution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+execution-service = { path = "../execution-service" }
+execution-protocol = { path = "../execution-protocol" }
+pipeline-core = { path = "../pipeline-core" }
+work-source = { path = "../work-source" }
+artifact-store = { path = "../artifact-store" }
+publisher = { path = "../publisher" }
+continuation = { path = "../continuation" }
+serde_json = "1"

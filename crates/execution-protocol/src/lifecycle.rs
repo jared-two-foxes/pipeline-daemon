@@ -1,6 +1,6 @@
 //! Durable execution identity is stable across dispatches and independent of queue attempts.
 use crate::DispatchId;
-use artifact_protocol::ArtifactRef;
+pub use artifact_protocol::ArtifactRef;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,8 @@ pub enum ExecutionState {
     Running,
     AwaitingInput { question: String },
     Completed { artifact: ArtifactRef },
+    ExportPending { evidence: serde_json::Value },
+    NotStarted { reason: String },
     Failed { reason: String },
     Cancelled,
 }
@@ -78,7 +80,7 @@ impl Execution {
     pub fn needs_dispatch(&self, pending: &[u64]) -> bool {
         use ExecutionState::*;
         match self.state() {
-            Pending | Failed { .. } => true,
+            Pending | NotStarted { .. } | Failed { .. } => true,
             AwaitingInput { .. } => self
                 .attempts
                 .last()

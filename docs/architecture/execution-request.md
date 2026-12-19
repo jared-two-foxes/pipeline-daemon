@@ -57,7 +57,7 @@ sequenceDiagram
 | Publication | The daemon or standalone caller supplies the supervisor-only flag `--publish`. | No publication permission travels in the payload. The supervisor retains the existing publication implementation. |
 | Credentials | Source access ends at capture. The supervisor configures model providers and managed services. | No credential fields in the protocol. Treat free text, decision proofs and the full request as sensitive. |
 
-The [daemon producer](../../crates/daemon/src/request.rs) sends a submitted payload to `linear-ticket-worker dispatch`. The standalone `run` command builds the same typed submission locally. Its legacy answer and review environment inputs apply only to standalone runs. The [supervisor](../../crates/worker/src/supervisor.rs) passes a [prepared payload](../../crates/worker/src/request.rs) to `linear-ticket-worker invoke`. Both payloads use the [delivery input](../../crates/pipeline-core/src/delivery.rs). The protocol crate has no dependency on these concrete types.
+The [local execution adapter](../../crates/local-execution/src/request.rs) sends a submitted payload to `linear-ticket-worker dispatch`. The standalone `run` command builds the same typed submission locally. Its legacy answer and review environment inputs apply only to standalone runs. The [supervisor](../../crates/worker/src/supervisor.rs) passes a [prepared payload](../../crates/worker/src/request.rs) to `linear-ticket-worker invoke`. Both payloads use the [delivery input](../../crates/pipeline-core/src/delivery.rs). The protocol crate has no dependency on these concrete types.
 
 ## Compatibility and failure handling
 

@@ -10,6 +10,24 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub struct Store<'a>(pub &'a Path);
+/// Hold the previous snapshot open to prevent inode reuse while waiting
+/// for atomic replacement. This is a polling hint, never a write guard.
+#[derive(Default)]
+pub struct Watch(Option<File>);
+impl Watch {
+    pub fn changed(&mut self, store: Store<'_>) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let current = File::open(store.0.join("queue.json"))?;
+        if let Some(prior) = &self.0 {
+            if prior.metadata()?.ino() == current.metadata()?.ino() {
+                return Ok(false);
+            }
+        }
+        self.0 = Some(current);
+        Ok(true)
+    }
+}
+
 pub enum Change<T> {
     Read(T),
     Commit(T),

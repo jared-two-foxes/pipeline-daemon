@@ -117,8 +117,10 @@ pub fn execute(
         .prepare(&mut job, input.feedback.is_some())?;
     emit(Observation::Checkpoint(Checkpoint::CheckoutPrepared));
     emit(Observation::Stage(Stage::Provisioning));
-    let environment_manager::Plan { environment, postgres } =
-        environment_manager::resolve(&work.join("repo"), &job.baseline, job.config.clone())?;
+    let environment_manager::Plan {
+        environment,
+        postgres,
+    } = environment_manager::resolve(&work.join("repo"), &job.baseline, job.config.clone())?;
     let report_path = work.join(WORKER_FILE);
     let result = work.join("result.json");
     // Clear previous outcomes and any sensitive files left by pre-protocol workers.
@@ -172,8 +174,17 @@ pub fn execute(
         .runtime
         .as_mut()
         .unwrap()
-        .run(options, postgres, &payload)?;
+        .run(options, postgres, &payload);
     attempt.release_runtime();
+    if std::env::var_os("PIPELINE_CANCEL_FILE").is_some_and(|p| std::path::Path::new(&p).exists())
+        && !status.as_ref().is_ok_and(|s| s.success())
+        && *attempt.release == Some(Release::WorkspaceRetained)
+    {
+        report.incident = None;
+        report.outcome = ExecutionOutcome::Reported(Outcome::Cancelled);
+        bail!("Cancelled");
+    }
+    let status = status?;
     let worker = ExecutionResult::<Checked>::read(&report_path)
         .context("Missing or invalid worker execution result")?;
     ensure!(
@@ -226,13 +237,20 @@ pub fn execute(
         .dispatch_id
         .as_ref()
         .context("Missing dispatch identity")?;
-    let artifact = store.save(
-        &job.repository,
-        &job.base,
-        dispatch.as_str(),
-        checked,
-        &bundle,
-    )?;
+    report.incident = Some(Incident::Export);
+    let artifact = store
+        .save(
+            &job.repository,
+            &job.base,
+            dispatch.as_str(),
+            checked,
+            &bundle,
+        )
+        .inspect_err(|error| {
+            if error.is::<artifact_store::InvalidBundle>() {
+                report.incident = Some(Incident::Verification);
+            }
+        })?;
     emit(Observation::Checkpoint(Checkpoint::BundleChecked));
     if publish {
         emit(Observation::Stage(Stage::Publication));
@@ -246,6 +264,46 @@ pub fn execute(
     export.persist(&result)?;
     report.incident = None;
     println!("{}\n{}", result.display(), bundle.display());
+    Ok(())
+}
+
+/// Re-export only the original, host-checked head. Never start a workload here.
+pub fn retry_export(repository: &str, ticket: &str, dispatch: &str) -> Result<()> {
+    let (workspace_id, base, checked): (Option<String>, String, Checked) =
+        serde_json::from_reader(std::io::stdin().lock())?;
+    let lease = Lease::acquire(&state_root(), repository, ticket, dispatch)?;
+    let result = (|| -> Result<_> {
+        let snapshot = Job::read(lease.work())?.context("Missing checkout snapshot")?;
+        ensure!(
+            snapshot.workspace_id == workspace_id
+                && snapshot.repository == repository
+                && snapshot.base == base
+                && snapshot.ticket == ticket
+                && checked.ticket == ticket
+                && snapshot.branch == checked.branch
+                && snapshot.baseline == checked.baseline,
+            "Retained export target changed"
+        );
+        artifact_store::Store::from_env().save(
+            repository,
+            &base,
+            dispatch,
+            &checked,
+            &lease.work().join("checked.bundle"),
+        )
+    })();
+    lease.release()?;
+    serde_json::to_writer(std::io::stdout(), &result?)?;
+    Ok(())
+}
+
+pub fn reconcile_release(repository: &str, ticket: &str, dispatch: &str) -> Result<()> {
+    if let Some(workspace) = Lease::retained(&state_root(), repository, ticket, dispatch)? {
+        Runtime::reconcile(workspace.lock())?;
+        workspace.release()?;
+    } else {
+        bail!("Missing retained dispatch lease")
+    }
     Ok(())
 }
 

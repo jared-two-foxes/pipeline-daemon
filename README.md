@@ -424,9 +424,17 @@ downgrading because older binaries cannot preserve decision history.
 Run the daemon in the foreground under a service manager. SIGTERM and SIGINT
 stop dispatch and drain the current job when sent to the daemon process.
 Under systemd, use `KillMode=mixed` and give `TimeoutStopSec` enough time for
-the worker and its cleanup. A failed or interrupted job is blocked. Inspect
-the logs, checkout, and Docker state before running
-`pipeline-daemon requeue JOB_ID`.
+the worker and its cleanup. On restart, the daemon looks up interrupted work. It resumes saved
+questions, verified outputs and unfinished exports. If the last execution
+was running without a confirmed outcome, inspect logs, retained locks and
+Docker state before using `pipeline-daemon requeue JOB_ID`.
+
+Use `pipeline-daemon cancel JOB_ID` to request cancellation. The built-in
+supervisor checks for cancellation before starting Docker and stops an active
+worker by its recorded container ID. A request may race with completion.
+Check job status and the execution release receipt before reusing resources.
+Custom supervisors must watch `PIPELINE_CANCEL_FILE` and report cancellation
+after stopping the writer. See [recovery](docs/architecture/durable-execution.md).
 
 ### Diagnosing a stopped attempt
 
@@ -457,20 +465,26 @@ inspect the daemon terminal or service journal for the original output.
 Keep those streams private. They can contain sensitive data, as can the
 decision history and input questions.
 
-After a ticket run succeeds, the daemon uses [publication target discovery](docs/architecture/publication-target.md)
-to find a unique PR from `ticket-worker/<ticket>` into the base branch in the
-same repository. Open PRs enter `awaiting_review`. Closed or merged PRs finish
-the job immediately. When publication is requested, a missing PR, ambiguous
-history or failed lookup blocks the job. Inspect GitHub before requeueing.
-With `PIPELINE_PUBLISH=0`, discovery remains optional.
-The daemon checks each waiting job every `PIPELINE_REVIEW_POLL_MS` (60000 by
-default) using the host's `gh` login.
+Use `submit OWNER/REPO BASE REFERENCE --publish true` to require a PR or
+`--publish false` for an implementation only. API submissions accept an optional
+boolean `publish`. If omitted, the daemon records its default at first claim.
+Setting `PIPELINE_PUBLISH=0` also prevents an existing PR obligation from
+publishing until re-enabled. An implementation-only job finishes after artifact
+verification without contacting GitHub for PR discovery.
+
+A matching [publication receipt](docs/architecture/publication-target.md)
+completes the job. Open PRs have `monitoring: true` and stay protected against
+duplicate submissions. The daemon checks them every `PIPELINE_REVIEW_POLL_MS`
+(60000 by default) using the host's `gh` login. Review feedback creates a new
+job with the same `delivery_id` and workspace. Follow `parent_job` to the
+previous result. Existing `awaiting_review` jobs without a receipt retain the
+legacy revision path.
 
 The [review policy](docs/architecture/review-policy.md) checks write access separately for each repository. Only change requests and inline
 review comments from eligible authors start a revision. The daemon's own
 comments are ignored. The revision run pushes a fast-forward commit to the PR
-branch and returns the job to `awaiting_review`. Reviewers may push commits too.
-If the branch has diverged from the last checked commit, the job blocks. Each job
+branch and records its own receipt. Reviewers may push commits too.
+If the branch has diverged from the last checked commit, the job blocks. Each delivery
 gets `PIPELINE_REVISION_LIMIT` revision rounds (default 3, up to 20). After that,
 the job waits in `awaiting_input` with the pending feedback. An operator answer
 starts a fresh round budget.
@@ -497,6 +511,7 @@ All endpoints need `Authorization: Bearer $PIPELINE_API_TOKEN`.
 | `POST /v1/jobs/{id}/answer` | Answer a question (`{"answer": "..."}`). |
 | `POST /v1/jobs/{id}/feedback` | Direct feedback while a PR is open (`{"feedback": "..."}`). |
 | `GET /v1/jobs/{id}/feedback` | Pending feedback and the review item keys already handled. |
+| `POST /v1/jobs/{id}/cancel` | Request cancellation. Check status separately for the terminal outcome. |
 | `POST /v1/jobs/{id}/requeue` | Requeue a blocked job. Returns 409 for any other state. |
 | `GET /v1/events?after=ID&limit=N` | Notification events after a cursor, oldest first. Limit 1–500, default 100. Use `next` as the following cursor. |
 

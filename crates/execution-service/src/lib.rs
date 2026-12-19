@@ -14,6 +14,9 @@ impl Service {
     pub fn new(directory: PathBuf) -> Self {
         Self(Store(directory))
     }
+    pub fn request_cancel(&self, id: &ExecutionId) -> Result<()> {
+        self.0.request_cancel(id)
+    }
     pub fn inspect(&self, id: &ExecutionId) -> Result<Option<Execution>> {
         self.0.inspect(id)
     }
@@ -34,6 +37,12 @@ pub struct Runtime<'a> {
 impl Handle {
     pub fn inspect(&self) -> &Execution {
         self.0.record()
+    }
+    pub fn exported(&mut self, artifact: ArtifactRef) -> Result<()> {
+        self.0.exported(artifact)
+    }
+    pub fn confirm_release(&mut self, dispatch: &execution_protocol::DispatchId) -> Result<()> {
+        self.0.confirm_release(dispatch)
     }
     pub fn cancel(&mut self) -> Result<()> {
         self.0.cancel()
@@ -73,7 +82,14 @@ impl Handle {
         );
         let (nonce, pending) = decisions;
         self.0.start(request.dispatch_id.clone(), pending.clone())?;
+        let marker = self.0.cancellation_path();
+        if marker.try_exists()? {
+            return self
+                .0
+                .finish(&request.dispatch_id, ExecutionState::Cancelled, false, None);
+        }
         let client = Supervisor {
+            cancel: Some(&marker),
             worker: runtime.worker,
             remove_env: runtime.remove_env,
         };
@@ -84,7 +100,12 @@ impl Handle {
                     release = response.report.release;
                     resolve(response, runtime.input_exit)
                 }
-                Err(reason) => (ExecutionState::Failed { reason }, false),
+                Err(execution_client::DispatchError::NotStarted(reason)) => {
+                    (ExecutionState::NotStarted { reason }, false)
+                }
+                Err(execution_client::DispatchError::Unconfirmed(reason)) => {
+                    (ExecutionState::Failed { reason }, false)
+                }
             };
         self.0.finish(&request.dispatch_id, state, cleanup, release)
     }
@@ -108,7 +129,25 @@ fn resolve(response: Response<serde_json::Value>, input_exit: i32) -> (Execution
     } else if report.cleanup == Cleanup::Pending {
         failed("Supervisor cleanup unconfirmed")
     } else if let Some(incident) = report.incident {
-        failed(&format!("{incident:?} failure"))
+        if incident == execution_protocol::Incident::Export && acknowledged && code == Some(1) {
+            match report.outcome {
+                ExecutionOutcome::Reported(Outcome::Completed(evidence))
+                    if evidence["head"].is_string() =>
+                {
+                    ExportPending { evidence }
+                }
+                _ => failed("Missing checked export evidence"),
+            }
+        } else if incident == execution_protocol::Incident::Preparation
+            && !cleanup
+            && matches!(report.outcome, ExecutionOutcome::NotStarted)
+        {
+            NotStarted {
+                reason: "Preparation failed before workload launch".into(),
+            }
+        } else {
+            failed(&format!("{incident:?} failure"))
+        }
     } else if let ExecutionOutcome::Reported(outcome) = report.outcome {
         match outcome {
             Outcome::Completed(_) if code == Some(0) && !acknowledged => {
@@ -131,8 +170,8 @@ fn resolve(response: Response<serde_json::Value>, input_exit: i32) -> (Execution
                 AwaitingInput { question }
             }
             Outcome::Cancelled if code == Some(1) => Cancelled,
-            Outcome::Blocked { .. } => failed("Workload blocked"),
-            Outcome::Failed { .. } => failed("Workload failed"),
+            Outcome::Blocked { reason } => failed(&reason),
+            Outcome::Failed { reason } => failed(&reason),
             _ => failed("Supervisor exit disagrees with execution result"),
         }
     } else {

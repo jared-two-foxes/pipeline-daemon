@@ -6,7 +6,7 @@ mod github;
 mod intake;
 mod slack;
 mod publication;
-mod request;
+
 mod result;
 mod scheduler;
 
@@ -17,7 +17,7 @@ use pipeline_core::{
 use review_policy::{Decision, Poll};
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -37,21 +37,6 @@ fn install_signal_handlers() -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The worker binary. `LINEAR_TICKET_WORKER` overrides it. Otherwise it is the sibling of this
-/// executable, which matches a `cargo build` or release layout.
-fn worker_binary() -> PathBuf {
-    if let Some(path) = env::var_os("LINEAR_TICKET_WORKER").filter(|value| !value.is_empty()) {
-        return path.into();
-    }
-    if let Ok(executable) = env::current_exe() {
-        let sibling = executable.with_file_name("linear-ticket-worker");
-        if sibling.exists() {
-            return sibling;
-        }
-    }
-    PathBuf::from("linear-ticket-worker")
 }
 
 /// Whether successful ticket runs publish a draft PR. Enabled unless `PIPELINE_PUBLISH=0`.
@@ -168,17 +153,21 @@ fn run_cli() -> Result<()> {
         [action, repository, base, ticket, rest @ ..] if action == "submit" => {
             let mut source = None;
             let mut config = None;
+            let mut publish = None;
             for pair in rest.chunks(2) {
                 match pair {
+                    [flag, value] if flag == "--publish" && publish.is_none() => {
+                        publish = Some(value.parse::<bool>().context("--publish expects true or false")?);
+                    }
                     [flag, name] if flag == "--source" && source.is_none() => source = Some(name.as_str()),
                     [flag, path] if flag == "--config" && config.is_none() => {
                         config = Some(pipeline_core::config::Config::read(Path::new(path))?);
                     }
-                    _ => bail!("Expected submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH]"),
+                    _ => bail!("Expected submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] [--publish true|false]"),
                 }
             }
             let source = source.unwrap_or(pipeline_core::source::DEFAULT_SOURCE);
-            println!("{}", queue.submit_with_config(repository, base, source, ticket, config)?);
+            println!("{}", queue.submit_request(repository, base, source, ticket, config, publish)?);
         }
         [action, rest @ ..] if action == "status" && rest.len() <= 1 => {
             let id = rest.first().map(|value| value.parse::<u64>()).transpose()?;
@@ -194,7 +183,7 @@ fn run_cli() -> Result<()> {
         }
         [action, id] if action == "execution" => {
             let id = id.clone().try_into().map_err(anyhow::Error::msg)?;
-            let record = result::service()?.inspect(&id)?.context("Unknown execution")?;
+            let record = local_execution::service()?.inspect(&id)?.context("Unknown execution")?;
             let mut row = serde_json::to_value(&record)?;
             row["status"] = serde_json::to_value(record.state())?;
             println!("{}", serde_json::to_string_pretty(&row)?);
@@ -215,14 +204,15 @@ fn run_cli() -> Result<()> {
         }
         [action, id, text] if action == "feedback" => {
             let id: u64 = id.parse()?;
-            queue.submit_feedback(id, text, revision_limit()?)?;
-            println!("Feedback recorded for job {id}");
+            let revision = queue.submit_feedback(id, text, revision_limit()?)?;
+            println!("Feedback recorded for job {id} in revision job {revision}");
         }
+        [action, id] if action == "cancel" => queue.cancel(id.parse()?)?,
         [action, id] if action == "requeue" => queue.requeue(id.parse()?)?,
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => scheduler::run(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => scheduler::run(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | execution EXECUTION_ID | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] [--publish true|false] | status [JOB_ID] | execution EXECUTION_ID | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | cancel JOB_ID | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

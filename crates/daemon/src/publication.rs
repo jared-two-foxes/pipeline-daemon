@@ -4,7 +4,7 @@ use pipeline_core::{
     diagnostics::{Stage, Trace},
     queue::{AttemptOutcome, Job, ReviewStatus},
 };
-use publication_target::{State as PullState, Target};
+use publication_target::State as PullState;
 
 pub fn reconcile(job: &Job, enabled: bool, detail: String, trace: &mut Trace) -> AttemptOutcome {
     trace.start(Stage::Publication);
@@ -12,40 +12,31 @@ pub fn reconcile(job: &Job, enabled: bool, detail: String, trace: &mut Trace) ->
     let Some(output) = job.pending_output() else {
         return blocked("Missing pending output".into());
     };
-    let store = artifact_store::Store::from_env();
     let artifact = &output.artifact;
-    let (pr_state, number, receipt) = if output.publish {
-        if !enabled {
-            return blocked("Publication pending but disabled".into());
-        }
-        match publisher::publish(&store, artifact, &job.repository, &job.base, &job.ticket) {
-            Err(e) => return blocked(format!("Publication failed: {e}")),
-            Ok((state, receipt)) => (state, receipt.number, Some(receipt)),
-        }
-    } else {
-        if let Err(e) = store
-            .load(artifact)
-            .and_then(|m| publisher::validate(&m, &job.repository, &job.base, &job.ticket))
+    if !output.publish {
+        if let Err(error) =
+            local_execution::verify(artifact, &job.repository, &job.base, &job.ticket)
         {
-            return blocked(format!("Artifact unavailable: {e}"));
+            return blocked(format!("Artifact unavailable: {error}"));
         }
-        match Target::new(&job.repository, &job.base, &job.ticket).lookup() {
-            Ok(Some(pr)) => (pr.state, pr.number, None),
-            Err(e) => {
-                eprintln!("Job {}: looking up the pull request failed: {e:#}", job.id);
-                return AttemptOutcome::Completed(detail);
-            }
-            Ok(None) => return AttemptOutcome::Completed(detail),
-        }
-    };
+        return AttemptOutcome::Completed(detail);
+    }
+    if !enabled {
+        return blocked("Publication pending but disabled".into());
+    }
+    let (pr_state, receipt) =
+        match publisher::reconcile(artifact, &job.repository, &job.base, &job.ticket) {
+            Ok(result) => result,
+            Err(error) => return blocked(format!("Publication failed: {error}")),
+        };
     let status = match pr_state {
         PullState::Open => ReviewStatus::Open,
         PullState::Merged => ReviewStatus::Merged,
         PullState::Closed => ReviewStatus::Closed,
     };
     AttemptOutcome::PullRequest {
-        number,
+        number: receipt.number,
         status,
-        receipt,
+        receipt: Some(receipt),
     }
 }

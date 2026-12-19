@@ -9,7 +9,24 @@ use std::{
     thread,
 };
 
+#[derive(Debug)]
+pub enum DispatchError {
+    NotStarted(String),
+    Unconfirmed(String),
+}
+impl From<String> for DispatchError {
+    fn from(reason: String) -> Self {
+        Self::Unconfirmed(reason)
+    }
+}
+impl From<&str> for DispatchError {
+    fn from(reason: &str) -> Self {
+        Self::Unconfirmed(reason.into())
+    }
+}
+
 pub struct Supervisor<'a> {
+    pub cancel: Option<&'a Path>,
     pub worker: &'a Path,
     pub remove_env: &'a [&'a str],
 }
@@ -36,15 +53,19 @@ impl Supervisor<'_> {
         stdout_hint: impl FnMut(&str) + Send,
         mut observe: impl FnMut(Message<'_, O>),
         mut acknowledge: impl FnMut(u64) -> bool,
-    ) -> Result<Response<T>, String> {
+    ) -> Result<Response<T>, DispatchError> {
         let bytes = request
             .encode()
             .map_err(|_| "Could not prepare execution request")?;
-        let directory =
-            tempfile::tempdir().map_err(|_| "Cannot allocate execution result directory")?;
+        let directory = tempfile::tempdir().map_err(|_| {
+            DispatchError::NotStarted("Cannot allocate execution result directory".into())
+        })?;
         let result_path = directory.path().join("result.json");
         let mut command = Command::new(self.worker);
-        command.arg("dispatch");
+        command.arg("dispatch").env_remove("PIPELINE_CANCEL_FILE");
+        if let Some(marker) = self.cancel {
+            command.env("PIPELINE_CANCEL_FILE", marker);
+        }
         for name in self.remove_env {
             command.env_remove(name);
         }
@@ -56,7 +77,7 @@ impl Supervisor<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("Starting worker: {error}"))?;
+            .map_err(|error| DispatchError::NotStarted(format!("Starting worker: {error}")))?;
         let mut stdin = child.stdin.take().expect("piped request");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -167,6 +188,7 @@ fn rejects_missing_and_stale_reports_even_after_successful_exit() {
     let dir = tempfile::tempdir().unwrap();
     let worker = dir.path().join("worker");
     let client = Supervisor {
+        cancel: None,
         worker: &worker,
         remove_env: &[],
     };
@@ -194,6 +216,6 @@ fn rejects_missing_and_stale_reports_even_after_successful_exit() {
         fs::write(&worker, format!("#!/bin/sh\ncat >/dev/null\n{script}\n")).unwrap();
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
         let result = client.dispatch::<(), ()>(&request, "", vec![], |_| {}, |_| {}, |_| false);
-        assert_eq!(result.err().as_deref(), Some(reason));
+        assert!(matches!(result,Err(DispatchError::Unconfirmed(message)) if message==reason));
     }
 }

@@ -13,7 +13,7 @@ The [daemon loop](daemon-loop.md) runs one job at a time. The daemon owns the su
 
 ## Claim and commit
 
-The scheduler checks notifications and due reviews between attempts. Idle sleep ends at the earlier of the polling interval and the review deadline. Long-running work can still delay review polling.
+The scheduler checks notifications and due reviews during the active attempt. Idle sleep observes the polling interval, review deadline and next retry. See the [acceptance review](acceptance.md) for the recovery cases and remaining operational limits.
 
 Under an exclusive lock the queue selects the lowest queued ID above the last claim, wrapping to the lowest queued ID when necessary. It commits the cursor with the claim. Older snapshots start with a zero cursor. A requeued low ID therefore waits behind higher IDs, including new arrivals. This policy assumes a finite backlog.
 

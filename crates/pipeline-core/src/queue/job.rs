@@ -16,6 +16,7 @@ pub enum State {
     /// A pull request is open for this ticket. The daemon waits for it to be merged or closed.
     AwaitingReview,
     Blocked,
+    Cancelled,
     Done,
 }
 
@@ -46,6 +47,25 @@ pub struct JobOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    /// Stable creation key shared by every obligation for this delivery.
+    #[serde(default)]
+    pub delivery_id: u64,
+    /// Durable reservation key written before contacting the execution service.
+    #[serde(default)]
+    pub reservation: Option<String>,
+    #[serde(default)]
+    pub parent_job: Option<u64>,
+    #[serde(default)]
+    pub monitoring: bool,
+    #[serde(default)]
+    pub publish_requested: Option<bool>,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub retry_at: Option<u64>,
+    #[serde(default)]
+    pub retries: u8,
+
     pub id: u64,
     pub repository: String,
     pub base: String,
@@ -103,6 +123,8 @@ fn default_source() -> String {
 /// Only these facts can end a claim. A successful execution still needs
 /// an output handoff before it can produce a completion.
 pub enum AttemptOutcome {
+    Cancelled,
+    Retry(String),
     Blocked(String),
     NeedsInput(String),
     Completed(String),
@@ -120,10 +142,13 @@ pub enum ReviewStatus {
 impl AttemptOutcome {
     pub fn state(&self) -> State {
         match self {
+            Self::Cancelled => State::Cancelled,
+            Self::Retry(_) => State::Queued,
             Self::Blocked(_) => State::Blocked,
             Self::NeedsInput(_) => State::AwaitingInput,
             Self::PullRequest {
                 status: ReviewStatus::Open,
+                receipt: None,
                 ..
             } => State::AwaitingReview,
             Self::Completed(_) | Self::PullRequest { .. } => State::Done,
@@ -146,6 +171,9 @@ impl Job {
     }
     pub fn pending(&self) -> Result<Vec<continuation::Pending>> {
         self.decisions.pending()
+    }
+    pub fn watching(&self) -> bool {
+        self.state == State::AwaitingReview || (self.state == State::Done && self.monitoring)
     }
     pub fn pending_output(&self) -> Option<&JobOutput> {
         self.outputs.last().filter(|o| o.pending)
@@ -184,6 +212,8 @@ impl Job {
         if self.state != State::Blocked {
             return Err(RequeueError::NotBlocked.into());
         }
+        self.retry_at = None;
+        self.retries = 0;
         self.enqueue();
         Ok(())
     }
@@ -198,6 +228,7 @@ impl Job {
             .context("Job attempt limit reached")?;
         self.decisions.prepare()?;
         self.attempts = attempt;
+        self.retry_at = None;
         self.state = State::Running;
         Ok(())
     }
@@ -229,17 +260,39 @@ impl Job {
         self.detail = Some(detail);
         Ok(())
     }
-    pub(super) fn interrupt(&mut self) {
-        self.state = State::Blocked;
+    pub(super) fn cancel(&mut self) -> Result<()> {
+        if self.cancel_requested {
+            return Ok(());
+        }
+        ensure!(
+            !matches!(self.state, State::Done | State::AwaitingReview),
+            "Already published or complete"
+        );
+        self.cancel_requested = true;
+        self.retry_at = None;
+        if self.state != State::Running {
+            self.state = State::Cancelled;
+            self.detail = Some("Cancelled".into());
+        }
+        Ok(())
+    }
+    pub(super) fn interrupt(&mut self, replay: bool) {
+        self.state = if replay {
+            State::Queued
+        } else {
+            State::Blocked
+        };
         let mut trace = Trace::default();
-        let reason = if self.outputs.last().is_some_and(|o| o.pending) {
+        let reason = if replay {
+            "Recovering confirmed action after interruption"
+        } else if self.outputs.last().is_some_and(|o| o.pending) {
             trace.start(crate::diagnostics::Stage::Publication);
             "Daemon interrupted after artifact capture. Requeue to resume from the verified artifact."
         } else {
             "Daemon interrupted during dispatch. Inspect the worker and checkout before requeueing."
         };
         self.attempt_history
-            .push(trace.finish(self.attempts, State::Blocked, reason, self.id));
+            .push(trace.finish(self.attempts, self.state, reason, self.id));
         self.detail = Some(reason.into());
     }
     fn check_claim(&self, claim: &Job) -> Result<()> {
@@ -262,6 +315,8 @@ impl Job {
                 && self.pending_output().is_none(),
             "Stale execution binding"
         );
+        ensure!(!self.cancel_requested, "Cancellation requested");
+        self.reservation = None;
         self.execution = Some(binding);
         Ok(())
     }
@@ -305,9 +360,24 @@ impl Job {
         trace: Trace,
     ) -> Result<String> {
         self.check_claim(claim)?;
+        self.monitoring = matches!(
+            &outcome,
+            AttemptOutcome::PullRequest {
+                status: ReviewStatus::Open,
+                receipt: Some(_),
+                ..
+            }
+        );
         let state = outcome.state();
         let pull_number = outcome.pull_number();
         let (detail, receipt) = match outcome {
+            AttemptOutcome::Cancelled => ("Cancelled".into(), None),
+            AttemptOutcome::Retry(reason) => {
+                ensure!(self.retries < 3, "Retry budget exhausted");
+                self.retry_at = Some(super::unix_now() + 5 * (1u64 << self.retries));
+                self.retries += 1;
+                (reason, None)
+            }
             AttemptOutcome::Blocked(text)
             | AttemptOutcome::NeedsInput(text)
             | AttemptOutcome::Completed(text) => (text, None),
@@ -374,7 +444,6 @@ impl Job {
                 output.pending = false;
             }
             self.feedback.clear();
-            self.kind = JobKind::Ticket;
         }
         Ok(self.detail.clone().unwrap_or_default())
     }

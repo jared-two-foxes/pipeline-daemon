@@ -20,6 +20,9 @@ pub enum EventKind {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    /// Together with job_id, identifies exactly one question across retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_id: Option<u64>,
     pub id: u64,
     pub job_id: u64,
     pub kind: EventKind,
