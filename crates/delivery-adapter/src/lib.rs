@@ -153,6 +153,7 @@ pub struct DeliveryJob {
 }
 
 pub struct DeliveryPipeline<'a> {
+    pub retained_input: &'a dyn Fn(u64),
     pub emit: &'a dyn Fn(Observation),
     pub design_model: &'a str,
     pub implementation_model: &'a str,
@@ -180,6 +181,7 @@ impl Workload for DeliveryPipeline<'_> {
 impl DeliveryPipeline<'_> {
     fn deliver(self, workspace: Workspace<'_>) -> Result<Checked> {
         let Self {
+            retained_input,
             emit,
             design_model,
             implementation_model,
@@ -214,7 +216,7 @@ impl DeliveryPipeline<'_> {
         } else {
             "Prepare or resume the design using the read-only Linear integration."
         };
-        decisions.reconcile(checkout, &job)?;
+        decisions.reconcile(checkout, &job, retained_input)?;
         let mut feature = read_feature(checkout, &job.ticket)?;
         if let Some(existing) = &feature {
             ensure!(
@@ -239,7 +241,7 @@ impl DeliveryPipeline<'_> {
                 design_objective,
                 &decisions.prompt(&notes)?,
             );
-            let acknowledged = decisions.reconcile(checkout, &job);
+            let acknowledged = decisions.reconcile(checkout, &job, retained_input);
             planning?;
             acknowledged?;
             feature = read_feature(checkout, &job.ticket)?;
@@ -270,7 +272,7 @@ impl DeliveryPipeline<'_> {
                 &decisions.prompt(&notes)?,
             );
             report_checkpoint(checkout, &job, emit);
-            let acknowledged = decisions.reconcile(checkout, &job);
+            let acknowledged = decisions.reconcile(checkout, &job, retained_input);
             delivery?;
             acknowledged?;
             ensure!(

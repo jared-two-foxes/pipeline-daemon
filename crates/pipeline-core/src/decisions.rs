@@ -4,7 +4,6 @@ use crate::queue::{Job, State};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
-pub const ACK_PREFIX: &str = "pipeline-decision-ack ";
 pub fn token() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)

@@ -9,7 +9,6 @@ mod result;
 
 use pipeline_core::{
     diagnostics::{Stage, Trace},
-    decisions::ACK_PREFIX,
     input::{ANSWER_ENV, REVIEW_ENV},
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
@@ -139,15 +138,15 @@ fn dispatch(
         hints
     });
     let mut events = execution_protocol::event::EventReader::new(&dispatch_id);
+    let receipts = execution_protocol::receipt::Receipts {
+        dispatch_id: &dispatch_id,
+        nonce: &nonce,
+    };
     forward(stderr, std::io::stderr(), |line| {
-        if let Some(ack) = line.strip_prefix(ACK_PREFIX) {
-            let Some((proof, value)) = ack.split_once(' ') else {
+        if line.starts_with(execution_protocol::receipt::PREFIX) {
+            let Some(id) = receipts.verify(line, &pending) else {
                 return;
             };
-            let Ok(id) = value.parse::<u64>() else { return };
-            if nonce.is_empty() || proof != nonce || !pending.contains(&id) {
-                return;
-            }
             match queue.acknowledge(job.id, job.attempts, &[id]) {
                 Ok(()) => pending.retain(|value| *value != id),
                 Err(error) => eprintln!("Saving decision acknowledgement failed: {error}"),

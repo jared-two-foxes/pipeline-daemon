@@ -111,8 +111,18 @@ if n == 4:
     sys.exit(75)
 assert [d["answer"] for d in data["pending"]] == ["sensitive response"]
 assert data["pending"][0]["question"] == "Which tenant?"
-proof = "forged" if n == 2 else data["nonce"]
-print("pipeline-decision-ack",proof,1,file=sys.stderr)
+def receipt(**changes):
+    frame = dict(version="1", dispatch_id=request["dispatch_id"], nonce=data["nonce"], id=1)
+    frame.update(changes)
+    print("pipeline-input-receipt", json.dumps(frame), file=sys.stderr)
+if n == 2:
+    print("pipeline-decision-ack",data["nonce"],1,file=sys.stderr)
+    receipt(nonce="forged")
+    receipt(dispatch_id="0"*32)
+    receipt(id=2)
+else:
+    receipt()
+    receipt()
 sys.exit(1)
 "#,
     )
