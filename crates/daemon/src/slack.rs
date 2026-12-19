@@ -1,15 +1,7 @@
-//! Delivers queued events to Slack through an incoming webhook.
-//!
-//! The queue keeps each event until delivery succeeds. A failed send is retried with backoff,
-//! so a Slack outage delays alerts without losing them. Without a webhook URL, events are
-//! discarded.
-
+//! Slack incoming webhook adapter. Only sanitized errors leave this module.
 use anyhow::{bail, ensure, Context, Result};
-use pipeline_core::queue::{Event, EventKind, Queue};
-use std::{
-    env,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use notification_delivery::{Event, EventKind, Sink};
+use std::{env, time::Duration};
 
 const MAX_TEXT_CHARS: usize = 3000;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,12 +19,18 @@ impl Slack {
             Ok(_) | Err(env::VarError::NotPresent) => return Ok(None),
             Err(error) => return Err(error).context("Reading PIPELINE_SLACK_WEBHOOK_URL"),
         };
-        ensure!(url.starts_with("https://"), "PIPELINE_SLACK_WEBHOOK_URL must be an https URL");
+        ensure!(
+            url.starts_with("https://"),
+            "PIPELINE_SLACK_WEBHOOK_URL must be an https URL"
+        );
         let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).build();
         Ok(Some(Self { url, agent }))
     }
+}
 
-    fn send(&self, text: &str) -> Result<()> {
+impl Sink for Slack {
+    fn send(&self, event: &Event) -> Result<()> {
+        let text = render(event);
         let body = serde_json::json!({ "text": text }).to_string();
         // Report only the status. Transport errors can echo the URL, which is a secret.
         match self
@@ -59,7 +57,11 @@ fn quote(text: &str) -> String {
     if escaped.chars().count() > MAX_TEXT_CHARS {
         clipped.push_str(" …");
     }
-    clipped.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+    clipped
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The Slack message for one event.
@@ -76,7 +78,10 @@ pub fn render(event: &Event) -> String {
         EventKind::Finished => format!(":tada: *{}* finished ({job})", event.ticket),
     }];
     if let Some(number) = event.pull_number {
-        lines.push(format!("https://github.com/{}/pull/{number}", event.repository));
+        lines.push(format!(
+            "https://github.com/{}/pull/{number}",
+            event.repository
+        ));
     }
     if !event.detail.trim().is_empty() {
         lines.push(quote(event.detail.trim()));
@@ -93,38 +98,6 @@ pub fn render(event: &Event) -> String {
         EventKind::PullRequestOpened | EventKind::Finished => {}
     }
     lines.join("\n")
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs()).unwrap_or_default()
-}
-
-/// Sends every due event. Without a sink, pending events are dropped so they do not accumulate.
-pub fn deliver(queue: &Queue, slack: Option<&Slack>) -> Result<()> {
-    match slack {
-        Some(slack) => deliver_with(queue, |text| slack.send(text)),
-        None => {
-            if !queue.due_events(u64::MAX)?.is_empty() {
-                queue.discard_events()?;
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Delivers due events through `send`, which receives the rendered message.
-pub fn deliver_with(queue: &Queue, mut send: impl FnMut(&str) -> Result<()>) -> Result<()> {
-    let now = unix_now();
-    for event in queue.due_events(now)? {
-        match send(&render(&event)) {
-            Ok(()) => queue.mark_delivered(event.id)?,
-            Err(error) => {
-                eprintln!("Notification {} not delivered: {error:#}", event.id);
-                queue.mark_failed(event.id, now)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -148,7 +121,10 @@ mod tests {
 
     #[test]
     fn question_text_is_escaped_and_quoted() {
-        let text = render(&event(EventKind::NeedsInput, "<!channel> use A & B\n```x```"));
+        let text = render(&event(
+            EventKind::NeedsInput,
+            "<!channel> use A & B\n```x```",
+        ));
         assert!(text.contains("> &lt;!channel&gt; use A &amp; B"));
         assert!(!text.contains("<!channel>"));
         assert!(text.contains("pipeline-daemon answer 4"));
@@ -167,33 +143,6 @@ mod tests {
         let text = render(&opened);
         assert!(text.contains("PR #12"));
         assert!(text.contains("https://github.com/owner/repo/pull/12"));
-    }
-
-    #[test]
-    fn failed_sends_are_retried_until_delivered() {
-        let directory = tempfile::tempdir().unwrap();
-        std::env::set_var("PIPELINE_DAEMON_STATE", directory.path());
-        let queue = Queue::from_env().unwrap();
-        let id = queue.submit("owner/repo", "main", "linear", "SA-1").unwrap();
-        queue.claim().unwrap();
-        queue.record_outcome(id, pipeline_core::queue::State::Blocked, "exit status: 1".into(), None).unwrap();
-
-        // An outage keeps the event and schedules a retry.
-        deliver_with(&queue, |_| bail!("Slack request failed")).unwrap();
-        assert!(queue.due_events(u64::MAX).unwrap()[0].attempts == 1);
-        assert!(queue.due_events(unix_now()).unwrap().is_empty(), "retry must wait for backoff");
-
-        // Once due, a successful send removes the event.
-        let mut sent = Vec::new();
-        let pending = queue.due_events(u64::MAX).unwrap();
-        queue.mark_failed(pending[0].id, 0).unwrap();
-        deliver_with(&queue, |text| {
-            sent.push(text.to_owned());
-            Ok(())
-        }).unwrap();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains("is blocked"));
-        assert!(queue.due_events(u64::MAX).unwrap().is_empty());
     }
 
     #[test]

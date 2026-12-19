@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 mod env_file;
 mod github;
-mod notify;
+mod slack;
 mod request;
 mod result;
 
@@ -194,8 +194,9 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
     let publish = publish_enabled()?;
     let limit = revision_limit()?;
-    let slack = notify::Slack::from_env()?;
-    if slack.is_some() {
+    let slack = slack::Slack::from_env()?;
+    let sink = slack.as_ref().map(|s| s as &dyn notification_delivery::Sink);
+    if sink.is_some() {
         eprintln!("Slack notifications enabled");
     } else {
         eprintln!("Slack notifications disabled. Set PIPELINE_SLACK_WEBHOOK_URL to enable them");
@@ -210,7 +211,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
     let mut last_review: Option<Instant> = None;
 
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = notify::deliver(queue, slack.as_ref()) {
+        if let Err(error) = notification_delivery::deliver(queue, sink) {
             eprintln!("Delivering notifications failed: {error:#}");
         }
         if last_review.is_none_or(|at| at.elapsed() >= Duration::from_millis(review_ms)) {
@@ -263,7 +264,7 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
                 remaining -= interval;
             }
         }
-        if let Err(error) = notify::deliver(queue, slack.as_ref()) {
+        if let Err(error) = notification_delivery::deliver(queue, sink) {
             eprintln!("Delivering notifications failed: {error:#}");
         }
         if once {

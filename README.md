@@ -513,10 +513,11 @@ an optional `"source"` field. Jobs saved before sources existed are `linear`.
 
 Set `PIPELINE_SLACK_WEBHOOK_URL` to an incoming webhook URL (https only) to receive a
 Slack message when a job needs an answer, is blocked, opens a PR, or finishes. The
-daemon records each event in the queue and keeps it until Slack accepts it. A failed
-send is retried with backoff up to five minutes apart, so a Slack outage delays
-messages instead of losing them. Without the variable, events are dropped and nothing
-is sent.
+daemon records each event in the queue and keeps it until Slack accepts it. The
+[notification delivery service](docs/architecture/notification-delivery.md)
+schedules retries from each failed send, starting at 10 seconds and backing
+off to five minutes. Without a webhook, pending events remain in the feed
+and are marked delivered without sending.
 
 Model output in messages is escaped and quoted. The webhook URL is a secret: it is
 never printed, and errors report only the HTTP status.

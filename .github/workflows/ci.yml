@@ -28,6 +28,11 @@ jobs:
         run: node --test worker/delivery-ready.test.mjs
       - name: Check workload dependency direction
         run: |
+          notifications=$(cargo tree --locked -p notification-delivery --edges normal,build --prefix none)
+          if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol |review-policy |ureq )' <<< "$notifications"; then
+            echo "Notification delivery must remain independent of queue, workload and HTTP adapters"
+            exit 1
+          fi
           policy=$(cargo tree --locked -p review-policy --edges normal,build --prefix none)
           if grep -Eq '^(pipeline-|execution-|delivery-adapter |linear-ticket-worker |workload-protocol )' <<< "$policy"; then
             echo "Review policy must remain independent of queue and execution code"
