@@ -74,6 +74,8 @@ pub struct Job {
     pub state: State,
     pub attempts: u64,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub execution: Option<ExecutionRef>,
     #[serde(default)]
     pub outputs: Vec<JobOutput>,
@@ -216,6 +218,7 @@ pub struct JobStatus {
     pub decision_count: usize,
     pub pending_input: Option<u64>,
     pub pending_decision_ids: Vec<u64>,
+    pub workspace_id: Option<String>,
     pub execution: Option<ExecutionRef>,
     pub outputs: Vec<JobOutput>,
     pub last_attempt: Option<Attempt>,
@@ -235,6 +238,7 @@ impl From<&Job> for JobStatus {
             decision_count: job.decisions.len(),
             pending_input: job.requested().map(|d| d.id),
             pending_decision_ids: job.pending_ids(),
+            workspace_id: job.workspace_id.clone(),
             execution: job.execution.clone(),
             outputs: job.outputs.clone(),
             last_attempt: job.attempt_history.last().cloned(),
@@ -456,6 +460,7 @@ impl Queue {
                 config,
                 state: State::Queued,
                 attempts: 0,
+                workspace_id: Some(token()?),
                 execution: None,
                 outputs: Vec::new(),
                 attempt_history: Vec::new(),
@@ -848,6 +853,7 @@ mod tests {
             config: None,
             state,
             attempts: 1,
+            workspace_id: None,
             execution: None,
             outputs: Vec::new(),
             attempt_history: Vec::new(),

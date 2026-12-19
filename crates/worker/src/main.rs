@@ -6,7 +6,6 @@ mod migrations;
 mod request;
 mod rust_tools;
 mod service_manifest;
-mod service_runtime;
 mod supervisor;
 mod tools;
 
@@ -17,21 +16,7 @@ use execution_protocol::{ExecutionResult, RESULT_ENV, WORKER_FILE};
 use pipeline_core::delivery::{self, DeliveryInput, Workload};
 use pipeline_core::input::{NeedsInput, NEEDS_INPUT_EXIT, NEEDS_INPUT_MARKER};
 use pipeline_core::process::{capture, git, sha};
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Job {
-    repository: String,
-    base: String,
-    ticket: String,
-    branch: String,
-    baseline: String,
-    /// Optional only to diagnose pre-snapshot workspaces without rebinding old evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    requirements: Option<pipeline_core::source::Requirements>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    config: Option<pipeline_core::config::Config>,
-}
+use workspace_manager::Snapshot as Job;
 
 fn main() {
     let container = matches!(std::env::args().nth(1).as_deref(), Some("invoke"));
@@ -117,6 +102,7 @@ fn run_cli(report: &mut ExecutionResult<Checked>) -> Result<()> {
                     .try_into()
                     .map_err(anyhow::Error::msg)?,
                 workspace: WorkspaceSpec {
+                    id: None,
                     repository: repository.clone(),
                     base: base.clone(),
                 },

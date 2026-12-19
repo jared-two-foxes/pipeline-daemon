@@ -2,7 +2,8 @@
 use crate::{capture, git, sha};
 use anyhow::{bail, ensure, Context, Result};
 use pipeline_core::config::{self, Bazel, Config, RustSpec, WorkerSpec, MAX_BYTES};
-pub(crate) use pipeline_core::config::PostgresSpec;
+#[cfg(test)]
+use pipeline_core::config::PostgresSpec;
 use std::path::Path;
 
 const PATH: &str = ".daemon/services.yml";

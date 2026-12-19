@@ -259,10 +259,16 @@ test uses the local Docker engine to verify connectivity, test-role privileges,
 and teardown without using a running development database:
 
 ```sh
-cargo test --locked -p linear-ticket-worker service_runtime::tests::docker_lifecycle -- --ignored
+cargo test --locked -p runtime-manager docker_ -- --ignored --test-threads=1
 ```
 
 ## Inspect and retry
+
+New queue jobs have a stable workspace ID across attempts and review revisions.
+Upgrade the daemon, supervisor and worker image together. A fresh submission for
+the same ticket cannot adopt an earlier checkout. After confirming that no
+worker or service still owns it, archive the old job directory before retrying
+the fresh submission. See [workspace and runtime recovery](docs/architecture/workspace-runtime.md).
 
 The default job directory is `.ticket-worker/OWNER/REPO/REFERENCE/`. It contains the dedicated checkout and, on a passed run, `result.json` and `checked.bundle`. Use `TICKET_WORKER_STATE` to choose a different root. The default worker timeout is one hour. Set `TICKET_WORKER_TIMEOUT` in seconds to override it.
 

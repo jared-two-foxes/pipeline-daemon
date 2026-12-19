@@ -27,6 +27,8 @@ impl TryFrom<String> for DispatchId {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub repository: String,
     pub base: String,
 }
@@ -57,7 +59,10 @@ fn invalid() -> io::Error {
 
 impl<E, W> ExecutionRequest<E, W> {
     fn validate(&self) -> io::Result<()> {
-        if self.workspace.repository.trim().is_empty()
+        if self.workspace.id.as_ref().is_some_and(|id| {
+            id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+            || self.workspace.repository.trim().is_empty()
             || self.workspace.base.trim().is_empty()
             || !(1..=86400).contains(&self.policy.timeout_seconds)
         {
@@ -106,6 +111,7 @@ mod tests {
             version: Version::V1,
             dispatch_id: "b".repeat(32).try_into().unwrap(),
             workspace: WorkspaceSpec {
+                id: None,
                 repository: "owner/repo".into(),
                 base: "main".into(),
             },

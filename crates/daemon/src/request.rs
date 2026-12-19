@@ -37,6 +37,7 @@ pub fn prepare(
         version: Version::V1,
         dispatch_id: token()?.try_into().map_err(anyhow::Error::msg)?,
         workspace: WorkspaceSpec {
+            id: job.workspace_id.clone(),
             repository: job.repository.clone(),
             base: job.base.clone(),
         },

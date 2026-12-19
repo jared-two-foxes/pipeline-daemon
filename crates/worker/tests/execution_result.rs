@@ -227,17 +227,39 @@ json.dump(result,open("owner/repo/SA-1/execution.json","w"))'"#;
     assert_eq!(verified.incident, None);
     assert_eq!(verified.cleanup, Cleanup::Complete);
     assert_eq!(
+        verified.release,
+        Some(execution_protocol::lifecycle::Release::Released)
+    );
+    assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(work.join("result.json")).unwrap())
             .unwrap(),
         checked
     );
     question.write(&dir.join("fixture")).unwrap();
+    // Simulate a timed-out Docker client without a trustworthy container ID.
+    let timed_out = run("echo incomplete > owner/repo/SA-1.lock/cid; exit 124", 1);
+    assert_eq!(timed_out.cleanup, Cleanup::Failed);
+    assert_eq!(
+        timed_out.release,
+        Some(execution_protocol::lifecycle::Release::RuntimeUnconfirmed)
+    );
+    let lock = dir.join("owner/repo/SA-1.lock");
+    assert_eq!(
+        fs::read_to_string(lock.join("dispatch")).unwrap(),
+        timed_out.dispatch_id.unwrap().as_str()
+    );
+    assert!(lock.join("cid").exists());
+    fs::remove_dir_all(lock).unwrap();
     let pause = run(
         &format!("{success}\ntouch owner/repo/SA-1.lock/retained\nexit 75"),
         75,
     );
     assert_eq!(pause.incident, None);
     assert_eq!(pause.cleanup, Cleanup::Failed);
+    assert_eq!(
+        pause.release,
+        Some(execution_protocol::lifecycle::Release::WorkspaceRetained)
+    );
     assert_eq!(
         pause.outcome,
         ExecutionOutcome::Reported(Outcome::NeedsInput("Which tenant?".into()))

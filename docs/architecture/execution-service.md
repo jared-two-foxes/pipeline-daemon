@@ -37,14 +37,14 @@ The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.r
 
 The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision handling, Pi setup, skill sequencing, verification and bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and records the typed outcome for the worker process. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
 
-The current adapter produces completion, a question or an invocation error. The [execution result contract](execution-result.md) carries all five outcomes across process boundaries. The sections below describe the target service and its first workload. Durable execution lookup, cancellation and release tracking remain design proposals. Delivery-specific fields in the daemon request belong to the adapter input.
+The current adapter produces completion, a question or an invocation error. The [execution result contract](execution-result.md) carries all five outcomes across process boundaries. The sections below describe the target service and its first workload. The [durable service](durable-execution.md) stores [workspace and runtime release reports](workspace-runtime.md). Live cancellation remains a proposal. Delivery-specific fields in the daemon request belong to the adapter input.
 
 ## What moves behind the interface?
 
 | Current location | Proposed split |
 |---|---|
-| [Supervisor](../../crates/worker/src/supervisor.rs) | Move checkout preparation and branch synchronization to Workspace Manager. Keep bundle identity checks at artifact handoff. Move draft creation to Publisher. |
-| [Service runtime](../../crates/worker/src/service_runtime.rs) and [migrations](../../crates/worker/src/migrations.rs) | Environment Manager coordinates service lifetime and readiness, including authorized setup inside the worker. |
+| [Supervisor](../../crates/worker/src/supervisor.rs) | The supervisor coordinates workspace and runtime leases, verifies bundle identity and hands off to the artifact store. |
+| [Service runtime](../../crates/runtime-manager/src/postgres.rs) and [migrations](../../crates/worker/src/migrations.rs) | Runtime Manager owns disposable PostgreSQL and readiness. The worker runs authorized migrations. |
 | [Delivery adapter](../../crates/delivery-adapter/src/lib.rs) and [verification bridge](../../verification.mjs) | The adapter isolates feature reads, skill invocation and evidence checks. Ultimately Delivery owns these decisions. |
 
 ## Internal boundaries

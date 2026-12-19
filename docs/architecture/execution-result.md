@@ -28,6 +28,7 @@ Example supervisor report after a question and a resource release failure:
 | artifact | Required on successful supervisor completion. Contains `id`, `dispatch_id` and `head`. Container reports cannot supply this field. |
 | outcome | `not_started`, `unknown` or `reported`. Report types are `completed`, `needs_input`, `blocked`, `failed` and `cancelled`. |
 | incident | Optional infrastructure or integration failure during preparation, invocation, transport, verification or publication. Any incident blocks the job. |
+| release | Optional [resource release report](workspace-runtime.md) supplied by the supervisor after acquisition. |
 | cleanup | `pending` inside the container. The supervisor reports `complete` or `failed`. A pending final state blocks acceptance. |
 
 Completion requires exit zero and acknowledgement of all pending decisions. A question requires exit 75 and nonempty text. Other outcomes block the current queue job. Missing, malformed, unsupported, oversized (over 8 MiB) and nonregular reports fail closed. A failed cleanup preserves the primary outcome and sets `attempt_history[].cleanup_failed`. Inspect the retained lock and resources before reusing that workspace. Cleanup alone never warrants repeating a verified implementation.

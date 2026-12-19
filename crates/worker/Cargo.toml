@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+runtime-manager = { path = "../runtime-manager" }
+workspace-manager = { path = "../workspace-manager" }
 publisher = { path = "../publisher" }
 artifact-store = { path = "../artifact-store" }
 work-source = { path = "../work-source" }
@@ -14,7 +16,6 @@ delivery-adapter = { path = "../delivery-adapter" }
 execution-host = { path = "../execution-host" }
 workload-protocol = { path = "../workload-protocol" }
 anyhow = "1"
-getrandom = "0.4"
 pipeline-core = { path = "../pipeline-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

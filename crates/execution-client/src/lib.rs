@@ -174,6 +174,7 @@ fn rejects_missing_and_stale_reports_even_after_successful_exit() {
         version: Version::V1,
         dispatch_id: "a".repeat(32).try_into().unwrap(),
         workspace: WorkspaceSpec {
+            id: None,
             repository: "owner/repo".into(),
             base: "main".into(),
         },

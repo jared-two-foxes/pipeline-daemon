@@ -26,6 +26,8 @@ impl ExecutionId {
 /// Stable reference to a pinned request. Credentials and answers stay with the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub key: String,
     pub repository: String,
     pub base: String,
@@ -42,8 +44,19 @@ pub enum ExecutionState {
     Cancelled,
 }
 
+/// Supervisor evidence, emitted only after acquiring a workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Release {
+    Released,
+    RuntimeUnconfirmed,
+    WorkspaceRetained,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ExecutionAttempt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
     pub dispatch_id: DispatchId,
     pub started_at: u64,
     pub finished_at: Option<u64>,

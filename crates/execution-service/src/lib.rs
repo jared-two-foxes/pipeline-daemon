@@ -49,6 +49,7 @@ impl Handle {
                     reason: "Interrupted before confirmed result".into(),
                 },
                 false,
+                None,
             )?;
         }
         Ok(())
@@ -65,7 +66,8 @@ impl Handle {
     ) -> Result<()> {
         let target = &self.inspect().request;
         ensure!(
-            request.workspace.repository == target.repository
+            request.workspace.id == target.workspace_id
+                && request.workspace.repository == target.repository
                 && request.workspace.base == target.base,
             "Execution workspace mismatch"
         );
@@ -75,12 +77,16 @@ impl Handle {
             worker: runtime.worker,
             remove_env: runtime.remove_env,
         };
+        let mut release = None;
         let (state, cleanup) =
             match client.dispatch(request, nonce, pending, stdout, observe, acknowledge) {
-                Ok(response) => resolve(response, runtime.input_exit),
+                Ok(response) => {
+                    release = response.report.release;
+                    resolve(response, runtime.input_exit)
+                }
                 Err(reason) => (ExecutionState::Failed { reason }, false),
             };
-        self.0.finish(&request.dispatch_id, state, cleanup)
+        self.0.finish(&request.dispatch_id, state, cleanup, release)
     }
 }
 
@@ -95,7 +101,11 @@ fn resolve(response: Response<serde_json::Value>, input_exit: i32) -> (Execution
     let failed = |reason: &str| Failed {
         reason: reason.to_owned(),
     };
-    let state = if report.cleanup == Cleanup::Pending {
+    let state = if report.release.is_some_and(|release| {
+        (release == Release::Released) != (report.cleanup == Cleanup::Complete)
+    }) {
+        failed("Inconsistent resource release report")
+    } else if report.cleanup == Cleanup::Pending {
         failed("Supervisor cleanup unconfirmed")
     } else if let Some(incident) = report.incident {
         failed(&format!("{incident:?} failure"))
@@ -140,6 +150,7 @@ mod tests {
 
     fn reference() -> RequestRef {
         RequestRef {
+            workspace_id: None,
             key: "1/0".into(),
             repository: "owner/repo".into(),
             base: "main".into(),
@@ -193,10 +204,11 @@ mod tests {
                 question: "Which tenant?".into(),
             },
             false,
+            None,
         )?;
         assert!(handle.0.start(second.clone(), vec![1]).is_err());
         handle.0.start(second.clone(), vec![2])?;
-        assert!(handle.0.finish(&first, Cancelled, false).is_err());
+        assert!(handle.0.finish(&first, Cancelled, false, None).is_err());
         let mut artifact = ArtifactRef {
             id: "a".repeat(64),
             head: "b".repeat(40),
@@ -209,11 +221,14 @@ mod tests {
                 Completed {
                     artifact: artifact.clone()
                 },
-                false
+                false,
+                None
             )
             .is_err());
         artifact.dispatch_id = second.as_str().into();
-        handle.0.finish(&second, Completed { artifact }, false)?;
+        handle
+            .0
+            .finish(&second, Completed { artifact }, false, None)?;
         assert!(!handle.inspect().needs_dispatch(&[3]));
         assert!(handle.cancel().is_err());
         Ok(())

@@ -27,6 +27,7 @@ pub fn dispatch(
 ) -> Result<(State, String)> {
     let service = service()?;
     let reference = RequestRef {
+        workspace_id: job.workspace_id.clone(),
         key: format!("{}/{}", job.id, job.outputs.len()),
         repository: job.repository.clone(),
         base: job.base.clone(),
