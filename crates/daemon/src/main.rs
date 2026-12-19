@@ -10,8 +10,7 @@ mod request;
 mod result;
 
 use pipeline_core::{
-    diagnostics::{Stage, Trace},
-    input::{ANSWER_ENV, REVIEW_ENV},
+    diagnostics::Trace,
     feedback::{render, FeedbackItem},
     queue::{revision_limit, Job, Queue, State},
 };
@@ -55,71 +54,6 @@ fn worker_binary() -> PathBuf {
         }
     }
     PathBuf::from("linear-ticket-worker")
-}
-
-/// Only the private supervisor result can authorize completion or a pause.
-fn dispatch(
-    queue: &Queue,
-    worker: &Path,
-    job: &mut Job,
-    publish: bool,
-    trace: &mut Trace,
-) -> (State, String) {
-    trace.start(Stage::Intake);
-    let requirements = match intake::resolve(queue, job) {
-        Ok(value) => value,
-        Err(error) => return (State::Blocked, format!("Source capture failed: {error}")),
-    };
-    trace.start(Stage::Startup);
-    let Ok((request, nonce)) = request::prepare(job, requirements) else {
-        return (State::Blocked, "Could not prepare execution request".into());
-    };
-    let mut remove_env = vec![ANSWER_ENV, REVIEW_ENV];
-    remove_env.extend_from_slice(work_source::SOURCE_ENV);
-    let client = execution_client::Supervisor {
-        worker,
-        remove_env: &remove_env,
-    };
-    let mut hints = Trace::default();
-    let response = client.dispatch(
-        &request,
-        &nonce,
-        job.pending_ids(),
-        |line| hints.hint(line),
-        |message| match message {
-            execution_client::Message::Event(event) => trace.observe(event),
-            execution_client::Message::Diagnostic(line) => trace.hint(line),
-        },
-        |id| match queue.acknowledge(job.id, job.attempts, &[id]) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("Saving decision acknowledgement failed: {error}");
-                false
-            }
-        },
-    );
-    trace.merge_output(hints);
-    match response {
-        Ok(response) => {
-            let artifact = response.report.artifact.clone();
-            let verdict = result::resolve(response, trace);
-            if verdict.0 != State::Done {
-                return verdict;
-            }
-            trace.start(Stage::Verification);
-            let Some(artifact) = artifact.filter(|a| a.dispatch_id == request.dispatch_id.as_str()) else {
-                return (State::Blocked, "Missing or stale verified artifact".into());
-            };
-            let saved = artifact_store::Store::from_env().load(&artifact)
-                .and_then(|m| publisher::validate(&m, &job.repository, &job.base, &job.ticket))
-                .and_then(|()| queue.save_output(job, artifact, publish));
-            match saved {
-                Ok(()) => verdict,
-                Err(error) => (State::Blocked, format!("Artifact handoff failed: {error}")),
-            }
-        }
-        Err(error) => (State::Blocked, error),
-    }
 }
 
 /// Whether successful ticket runs publish a draft PR. Enabled unless `PIPELINE_PUBLISH=0`.
@@ -252,7 +186,8 @@ fn run_loop(queue: &Queue, once: bool) -> Result<()> {
             let (state, detail) = if job.outputs.last().is_some_and(|o| o.pending) {
                 (State::Done, "Resuming verified output".into())
             } else {
-                dispatch(queue, &worker, &mut job, publish, &mut trace)
+                result::dispatch(queue, &worker, &mut job, publish, &mut trace)
+                    .unwrap_or_else(|error| (State::Blocked, format!("{error:#}")))
             };
             let (state, detail, pull_number, receipt) = if state == State::Done {
                 publication::reconcile(&job, publish, detail, &mut trace)
@@ -355,6 +290,13 @@ fn run_cli() -> Result<()> {
             }).collect::<Result<Vec<_>>>()?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
         }
+        [action, id] if action == "execution" => {
+            let id = id.clone().try_into().map_err(anyhow::Error::msg)?;
+            let record = result::service()?.inspect(&id)?.context("Unknown execution")?;
+            let mut row = serde_json::to_value(&record)?;
+            row["status"] = serde_json::to_value(record.state())?;
+            println!("{}", serde_json::to_string_pretty(&row)?);
+        }
         [action, id] if action == "decisions" => {
             let job = queue.jobs(Some(id.parse()?))?.pop().context("No job has that ID")?;
             println!("{}", serde_json::to_string_pretty(&job.decisions)?);
@@ -378,7 +320,7 @@ fn run_cli() -> Result<()> {
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
         [action] if action == "run" => run_loop(&queue, false)?,
         [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
-        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
+        _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | execution EXECUTION_ID | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())
 }

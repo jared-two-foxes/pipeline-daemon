@@ -1,4 +1,5 @@
 //! One structured result per invocation. Processes use private, fresh paths.
+pub mod lifecycle;
 pub mod event;
 pub mod receipt;
 mod request;

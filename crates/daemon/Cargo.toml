@@ -12,7 +12,7 @@ work-source = { path = "../work-source" }
 publication-target = { path = "../publication-target" }
 notification-delivery = { path = "../notification-delivery" }
 review-policy = { path = "../review-policy" }
-execution-client = { path = "../execution-client" }
+execution-service = { path = "../execution-service" }
 execution-protocol = { path = "../execution-protocol" }
 anyhow = "1"
 dotenvy = "0.15.7"

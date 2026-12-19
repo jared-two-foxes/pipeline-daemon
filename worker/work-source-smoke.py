@@ -70,9 +70,19 @@ sys.exit(75)
             status = call("/1")
             assert status["state"] == "awaiting_input", status
             assert "Private UTC fixtures" not in json.dumps(status)
+            execution_id = status["execution"]["id"]
+            record = json.loads(subprocess.check_output(
+                [binaries / "pipeline-daemon", "execution", execution_id],
+                env=daemon_env, cwd=root, timeout=15))
+            assert record["status"]["state"] == "awaiting_input"
+            assert len(record["attempts"]) == attempt + 1
+            assert "Private UTC fixtures" not in json.dumps(record)
+            assert "Use one tenant" not in json.dumps(record)
             if attempt == 0:
+                first_execution = execution_id
                 document.unlink()
                 call("/1/answer", dict(answer="Use one tenant"))
+        assert execution_id == first_execution
         requests = [json.loads(line) for line in (root / "requests").read_text().splitlines()]
         assert len(requests) == 2 and requests[0]["dispatch_id"] != requests[1]["dispatch_id"]
         inputs = [r["workload"]["delivery_pipeline"]["input"] for r in requests]

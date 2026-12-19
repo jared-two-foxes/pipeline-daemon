@@ -1,0 +1,17 @@
+[package]
+name = "execution-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+execution-protocol = { path = "../execution-protocol" }
+execution-store = { path = "../execution-store" }
+execution-client = { path = "../execution-client" }
+serde = "1"
+
+[dev-dependencies]
+artifact-protocol = { path = "../artifact-protocol" }
+tempfile = "3"

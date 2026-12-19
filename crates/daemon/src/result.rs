@@ -1,77 +1,105 @@
-//! Convert the supervisor verdict to queue policy without storing raw workload data.
-use execution_client::Response;
-use execution_protocol::{Cleanup, ExecutionOutcome, Outcome};
-use pipeline_core::{diagnostics::Trace, input::NEEDS_INPUT_EXIT, queue::State};
+//! Project the durable execution verdict onto queue policy.
+use anyhow::{Context, Result};
+use execution_protocol::lifecycle::{ExecutionId, ExecutionState, RequestRef};
+use execution_service::{Message, Runtime, Service};
+use pipeline_core::{
+    decisions::token,
+    diagnostics::{Stage, Trace},
+    input::{ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
+    queue::{Job, Queue, State},
+};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
-pub fn resolve(response: Response<serde_json::Value>, trace: &mut Trace) -> (State, String) {
-    let Response {
-        report,
-        code,
-        acknowledged,
-    } = response;
-    let cleanup = match report.cleanup {
-        Cleanup::Pending => return (State::Blocked, "Supervisor cleanup unconfirmed".into()),
-        Cleanup::Failed => "; cleanup failed, inspect retained resources",
-        Cleanup::Complete => "",
-    };
-    trace.record_cleanup(report.cleanup == Cleanup::Failed);
-    let blocked = |reason: &str| (State::Blocked, format!("{reason}{cleanup}"));
-    if let Some(incident) = report.incident {
-        return blocked(&format!("{incident:?} failure"));
-    }
-    let ExecutionOutcome::Reported(outcome) = report.outcome else {
-        return blocked("No confirmed workload outcome");
-    };
-    match outcome {
-        Outcome::Completed(_) if code == Some(0) && !acknowledged => {
-            blocked("Worker did not acknowledge all pending decisions")
-        }
-        Outcome::Completed(_) if code == Some(0) => {
-            (State::Done, format!("Execution completed{cleanup}"))
-        }
-        Outcome::NeedsInput(question) if code == Some(NEEDS_INPUT_EXIT) => {
-            (State::AwaitingInput, question)
-        }
-        Outcome::Blocked { .. } => blocked("Workload blocked"),
-        Outcome::Failed { .. } => blocked("Workload failed"),
-        Outcome::Cancelled => blocked("Workload cancelled"),
-        _ => blocked("Supervisor exit disagrees with execution result"),
-    }
+pub fn service() -> Result<Service> {
+    let root = env::var_os("PIPELINE_DAEMON_STATE").context("Missing queue root")?;
+    Ok(Service::new(PathBuf::from(root).join("executions")))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use execution_protocol::{ExecutionResult, Incident};
-
-    #[test]
-    fn cleanup_failure_preserves_verified_success_but_status_and_decisions_must_agree() {
-        let mut trace = Trace::default();
-        let response = |code, acknowledged| Response {
-            code: Some(code),
-            acknowledged,
-            report: ExecutionResult {
-                outcome: ExecutionOutcome::Reported(Outcome::Completed(serde_json::json!(
-                    "verified"
-                ))),
-                cleanup: Cleanup::Failed,
-                incident: None,
-                ..Default::default()
+pub fn dispatch(
+    queue: &Queue,
+    worker: &Path,
+    job: &mut Job,
+    publish: bool,
+    trace: &mut Trace,
+) -> Result<(State, String)> {
+    let service = service()?;
+    let reference = RequestRef {
+        key: format!("{}/{}", job.id, job.outputs.len()),
+        repository: job.repository.clone(),
+        base: job.base.clone(),
+    };
+    let (mut execution, intent) = if let Some(binding) = &job.execution {
+        let id = binding.id.clone().try_into().map_err(anyhow::Error::msg)?;
+        (service.open(&id, &reference)?, binding.publish)
+    } else {
+        trace.start(Stage::Intake);
+        job.requirements =
+            Some(crate::intake::resolve(queue, job).context("Source capture failed")?);
+        let id: ExecutionId = token()?.try_into().map_err(anyhow::Error::msg)?;
+        let handle = service.submit(&id, &reference)?;
+        queue.bind_execution(job, id.as_str().to_owned(), publish)?;
+        (handle, publish)
+    };
+    execution.recover_interrupted()?;
+    let pending = job.pending_ids();
+    if execution.inspect().needs_dispatch(&pending) {
+        trace.start(Stage::Startup);
+        let requirements = job
+            .requirements
+            .clone()
+            .context("Missing pinned requirements")?;
+        let (request, nonce) = crate::request::prepare(job, requirements)
+            .map_err(|_| anyhow::anyhow!("Could not prepare execution request"))?;
+        let mut remove_env = vec![ANSWER_ENV, REVIEW_ENV];
+        remove_env.extend_from_slice(work_source::SOURCE_ENV);
+        let mut hints = Trace::default();
+        execution.resume(
+            Runtime {
+                worker,
+                remove_env: &remove_env,
+                input_exit: NEEDS_INPUT_EXIT,
             },
-        };
-        assert_eq!(resolve(response(1, true), &mut trace).0, State::Blocked);
-        assert_eq!(resolve(response(0, false), &mut trace).0, State::Blocked);
-        let (state, detail) = resolve(response(0, true), &mut trace);
-        assert_eq!(state, State::Done);
-        assert_eq!(
-            trace.finish(1, state, &detail, 1).cleanup_failed,
-            Some(true)
-        );
-        let mut failed = response(0, true);
-        failed.report.incident = Some(Incident::Publication);
-        let (state, detail) = resolve(failed, &mut Trace::default());
-        assert_eq!(state, State::Blocked);
-        assert!(detail.starts_with("Publication failure"));
-        assert!(detail.contains("cleanup failed"));
+            &request,
+            (&nonce, pending),
+            |line| hints.hint(line),
+            |message| match message {
+                Message::Event(event) => trace.observe(event),
+                Message::Diagnostic(line) => trace.hint(line),
+            },
+            |id| match queue.acknowledge(job.id, job.attempts, &[id]) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("Saving decision acknowledgement failed: {error}");
+                    false
+                }
+            },
+        )?;
+        trace.merge_output(hints);
     }
+    let record = execution.inspect();
+    let cleanup = record.attempts.last().is_some_and(|a| a.cleanup_failed);
+    trace.record_cleanup(cleanup);
+    let suffix = if cleanup {
+        "; cleanup failed, inspect retained resources"
+    } else {
+        ""
+    };
+    Ok(match record.state() {
+        ExecutionState::Completed { artifact } => {
+            trace.start(Stage::Verification);
+            artifact_store::Store::from_env()
+                .load(artifact)
+                .and_then(|m| publisher::validate(&m, &job.repository, &job.base, &job.ticket))
+                .and_then(|()| queue.save_output(job, artifact.clone(), intent))
+                .context("Artifact handoff failed")?;
+            (State::Done, format!("Execution completed{suffix}"))
+        }
+        ExecutionState::AwaitingInput { question } => (State::AwaitingInput, question.clone()),
+        ExecutionState::Failed { reason } => (State::Blocked, format!("{reason}{suffix}")),
+        ExecutionState::Cancelled => (State::Blocked, format!("Workload cancelled{suffix}")),
+        _ => anyhow::bail!("Execution has no confirmed result"),
+    })
 }

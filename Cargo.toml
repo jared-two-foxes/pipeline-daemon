@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/execution-store",
+    "crates/execution-service",
     "crates/publisher",
     "crates/artifact-store",
     "crates/artifact-protocol",

@@ -29,6 +29,7 @@ fn successful_execution_requires_unambiguous_discovery_when_publishing() {
                 r#"#!/usr/bin/env python3
 import json,sys,os,hashlib,subprocess,pathlib
 assert sys.argv[1:] == ["dispatch"]
+pathlib.Path("before-handoff").write_bytes(pathlib.Path("queue/queue.json").read_bytes())
 def git(*args):
     return subprocess.check_output(["git","-c","user.name=test","-c","user.email=test@example.org",*args]).decode().strip()
 branch="ticket-worker/fixture"
@@ -119,6 +120,27 @@ esac
         assert_eq!(status[0]["pull_number"], json!(number));
         let output = &status[0]["outputs"][0];
         assert_eq!(output["pending"], expected == "blocked");
+        let id = output["execution_id"].as_str().unwrap();
+        let inspect =
+            || serde_json::from_slice::<serde_json::Value>(&run(&["execution", id])).unwrap();
+        let record = inspect();
+        assert_eq!(record["status"]["state"], "completed");
+        assert_eq!(record["status"]["artifact"], output["artifact"]);
+        if publish == "0" && response == json!([]) {
+            // Simulate losing the daemon after the service persisted completion but
+            // before the queue committed the output. Only the execution record survives.
+            fs::copy(dir.join("before-handoff"), dir.join("queue/queue.json")).unwrap();
+            fs::remove_file(dir.join("worker")).unwrap();
+            fs::remove_file(dir.join("fixture.md")).unwrap();
+            run(&["run", "--once"]);
+            run(&["requeue", "1"]);
+            run(&["run", "--once"]);
+            let resumed: serde_json::Value =
+                serde_json::from_slice(&run(&["status", "1"])).unwrap();
+            assert_eq!(resumed[0]["state"], "done", "{resumed}");
+            assert_eq!(resumed[0]["outputs"][0], *output);
+            assert_eq!(inspect(), record);
+        }
         if publish == "1" && response == json!([]) {
             let artifact = &output["artifact"];
             let head = artifact["head"].as_str().unwrap();

@@ -357,6 +357,11 @@ queue and `$TICKET_WORKER_STATE/artifacts` across restarts. Artifacts include
 repository history and are retained until manually removed.
 Publishing needs host Git push access and `gh` write access to the repository.
 
+Use `pipeline-daemon execution EXECUTION_ID` to inspect a [durable execution](docs/architecture/durable-execution.md).
+Find the ID in `pipeline-daemon status JOB_ID` under `execution.id` while work
+is active or `outputs[].execution_id` after handoff. Back up the entire daemon
+state directory, including `executions/`, alongside the artifact store.
+
 When the model needs a human decision, a structured question and exit status 75
 move the job into `awaiting_input`. The daemon logs the question, stores it in
 `pipeline-daemon status JOB_ID`, and continues with the next queued job. Answer it with:

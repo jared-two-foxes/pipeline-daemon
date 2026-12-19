@@ -6,10 +6,10 @@ Upgrade the daemon, supervisor and container image together. Both handoffs must 
 
 ## One report at each boundary
 
-1. The daemon creates a fresh temporary directory per dispatch. Only the supervisor receives its result path. The supervisor clears the previous `/job/execution.json` under the workspace lock before launching the container.
+1. The execution client creates a fresh temporary directory per dispatch. Only the supervisor receives its result path. The supervisor clears the previous `/job/execution.json` under the workspace lock before launching the container.
 2. The worker atomically writes `/job/execution.json` with cleanup pending. Preparation failures leave the workload unstarted. Invocation errors leave its outcome unknown. A reported outcome carries the workload's typed value or question.
 3. The supervisor requires a matching exit and validates a completed delivery against the expected ticket, branch, baseline, status, head and bundle. It saves a [verified artifact](verified-artifacts.md) and exports the checked payload to `result.json` for CLI consumers. Only standalone `run --publish` requests publication inside the supervisor.
-4. The supervisor records cleanup independently and writes the final report to the daemon's private path. The daemon reads it after process exit. It retains the queue decision, bounded diagnostics and cleanup flag in attempt history. The full report is temporary. Progress and stderr markers cannot authorize completion or a pause.
+4. The supervisor records cleanup independently and writes the final report to the daemon's private path. The execution client reads it after process exit. The service saves the [execution verdict](durable-execution.md) before the daemon updates the queue. The daemon retains the queue decision, bounded diagnostics and cleanup flag in attempt history. The full report is temporary. Progress and stderr markers cannot authorize completion or a pause.
 
 Example supervisor report after a question and a resource release failure:
 
