@@ -5,11 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+queue-store = { path = "../queue-store" }
+continuation = { path = "../continuation" }
 artifact-protocol = { path = "../artifact-protocol" }
 work-source-protocol = { path = "../work-source-protocol" }
 notification-delivery = { path = "../notification-delivery" }
 anyhow = "1"
-getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

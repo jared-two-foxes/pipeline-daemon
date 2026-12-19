@@ -5,6 +5,7 @@
 [Component and data ownership](docs/architecture/ownership.md) records the proposed boundaries for a delivery.
 
 [Daemon execution loop](docs/architecture/daemon-loop.md) records the four external boundaries and scheduling policy.
+[Daemon subsystems](docs/architecture/daemon-subsystems.md) describes job transitions, queue transactions, scheduling and worker preparation.
 
 [Execution Service](docs/architecture/execution-service.md) explores how to run and recover one dispatch. [Execution data flows](docs/architecture/execution-data.md) traces inputs, retained state and outputs across a pause and resume.
 

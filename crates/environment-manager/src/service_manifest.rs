@@ -206,6 +206,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_plan_retains_migrations_without_host_database_settings() {
+        let root = repo();
+        let baseline = commit(root.path());
+        let submitted = config::parse(r#"version: 1
+services:
+  postgres:
+    type: postgres
+    version: 16
+    database: ordna_test
+    migrations:
+      provider: sqlx
+      directory: migrations
+      timeout_seconds: 120
+"#).unwrap();
+        let plan = crate::resolve(root.path(), &baseline, Some(submitted)).unwrap();
+        assert_eq!(plan.postgres.unwrap().database, "ordna_test");
+        let worker = serde_json::to_value(plan.environment).unwrap();
+        assert_eq!(worker["migrations"]["directory"], "migrations");
+        assert!(!worker.to_string().contains("ordna_test"));
+    }
+
+    #[test]
     fn submitted_config_replaces_the_manifest_but_respects_native_pins() {
         let root = repo();
         let repo = root.path();

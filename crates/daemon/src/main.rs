@@ -1,6 +1,6 @@
 //! Runs queued ticket jobs one at a time and provides the operator CLI for the queue.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 mod env_file;
 mod github;
 mod intake;
@@ -8,19 +8,17 @@ mod slack;
 mod publication;
 mod request;
 mod result;
+mod scheduler;
 
 use pipeline_core::{
-    diagnostics::Trace,
     feedback::{render, FeedbackItem},
-    queue::{revision_limit, Job, Queue, State},
+    queue::{revision_limit, Job, Queue},
 };
 use review_policy::{Decision, Poll};
 use std::{
     env,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -129,102 +127,6 @@ fn review_job(
     queue.apply_feedback(job.id, &handled, items, limit)
 }
 
-/// Maximum revision rounds per job before an operator must answer. `PIPELINE_REVISION_LIMIT`.
-fn run_loop(queue: &Queue, once: bool) -> Result<()> {
-    // Keep the lock file open for the whole run so a second daemon cannot start.
-    let _lock = queue.acquire_daemon_lock()?;
-    let poll_ms: u64 = match env::var("PIPELINE_DAEMON_POLL_MS") {
-        Ok(value) => value.parse()?,
-        Err(env::VarError::NotPresent) => 2_000,
-        Err(error) => return Err(error).context("Reading PIPELINE_DAEMON_POLL_MS"),
-    };
-    ensure!((1..=60_000).contains(&poll_ms), "Polling interval must be 1–60000 ms");
-    let review_ms: u64 = match env::var("PIPELINE_REVIEW_POLL_MS") {
-        Ok(value) => value.parse()?,
-        Err(env::VarError::NotPresent) => 60_000,
-        Err(error) => return Err(error).context("Reading PIPELINE_REVIEW_POLL_MS"),
-    };
-    ensure!((1_000..=3_600_000).contains(&review_ms), "Review polling interval must be 1000–3600000 ms");
-    let publish = publish_enabled()?;
-    let limit = revision_limit()?;
-    let slack = slack::Slack::from_env()?;
-    let sink = slack.as_ref().map(|s| s as &dyn notification_delivery::Sink);
-    if sink.is_some() {
-        eprintln!("Slack notifications enabled");
-    } else {
-        eprintln!("Slack notifications disabled. Set PIPELINE_SLACK_WEBHOOK_URL to enable them");
-    }
-    if publish {
-        eprintln!("Publishing draft PRs for successful ticket runs (set PIPELINE_PUBLISH=0 to disable)");
-    }
-    let worker = worker_binary();
-    install_signal_handlers()?;
-    queue.recover_interrupted()?;
-    // Poll reviews on the first pass, then at most once per review interval.
-    let mut last_review: Option<Instant> = None;
-
-    while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = notification_delivery::deliver(queue, sink) {
-            eprintln!("Delivering notifications failed: {error:#}");
-        }
-        if last_review.is_none_or(|at| at.elapsed() >= Duration::from_millis(review_ms)) {
-            if let Err(error) = poll_reviews(queue, limit) {
-                eprintln!("Checking reviews failed: {error:#}");
-            }
-            last_review = Some(Instant::now());
-        }
-        if let Some(mut job) = queue.claim()? {
-            let structured = env::var("PIPELINE_LOG_FORMAT").as_deref() == Ok("json");
-            if structured {
-                eprintln!("{}", serde_json::json!({
-                    "event":"attempt_started", "job":job.id, "attempt":job.attempts
-                }));
-            } else {
-                eprintln!("Starting job {} ({}), attempt {}", job.id, job.ticket, job.attempts);
-            }
-            let mut trace = Trace::default();
-            let (state, detail) = if job.outputs.last().is_some_and(|o| o.pending) {
-                (State::Done, "Resuming verified output".into())
-            } else {
-                result::dispatch(queue, &worker, &mut job, publish, &mut trace)
-                    .unwrap_or_else(|error| (State::Blocked, format!("{error:#}")))
-            };
-            let (state, detail, pull_number, receipt) = if state == State::Done {
-                publication::reconcile(&job, publish, detail, &mut trace)
-            } else {
-                (state, detail, None, None)
-            };
-            let detail = queue.record_attempt(job.id, state, detail, pull_number, receipt, trace)?;
-            if structured {
-                eprintln!("{}", serde_json::json!({
-                    "event":"attempt_finished", "job":job.id, "attempt":job.attempts,
-                    "state":state, "pull_number":pull_number
-                }));
-            } else if state == State::AwaitingInput {
-                eprintln!("Job {} is awaiting input: {detail}", job.id);
-                eprintln!("Answer with: pipeline-daemon answer {} TEXT", job.id);
-            } else {
-                eprintln!("Job {}: {detail}", job.id);
-            }
-        } else if !once {
-            // Check shutdown during long polling intervals.
-            let mut remaining = Duration::from_millis(poll_ms);
-            while !remaining.is_zero() && !STOP.load(Ordering::Relaxed) {
-                let interval = remaining.min(Duration::from_millis(100));
-                thread::sleep(interval);
-                remaining -= interval;
-            }
-        }
-        if let Err(error) = notification_delivery::deliver(queue, sink) {
-            eprintln!("Delivering notifications failed: {error:#}");
-        }
-        if once {
-            break;
-        }
-    }
-    Ok(())
-}
-
 /// Shows how a job's pull request feedback is being handled, so an operator can see why a
 /// comment did or did not start a revision.
 fn show_reviews(queue: &Queue, id: u64) -> Result<()> {
@@ -318,8 +220,8 @@ fn run_cli() -> Result<()> {
         }
         [action, id] if action == "requeue" => queue.requeue(id.parse()?)?,
         [action, id] if action == "reviews" => show_reviews(&queue, id.parse()?)?,
-        [action] if action == "run" => run_loop(&queue, false)?,
-        [action, once] if action == "run" && once == "--once" => run_loop(&queue, true)?,
+        [action] if action == "run" => scheduler::run(&queue, false)?,
+        [action, once] if action == "run" && once == "--once" => scheduler::run(&queue, true)?,
         _ => bail!("Usage: pipeline-daemon [--env-file PATH] submit OWNER/REPO BASE REFERENCE [--source NAME] [--config PATH] | status [JOB_ID] | execution EXECUTION_ID | decisions JOB_ID | answer JOB_ID [DECISION_ID] TEXT | feedback JOB_ID TEXT | requeue JOB_ID | reviews JOB_ID | run [--once]"),
     }
     Ok(())

@@ -7,7 +7,6 @@ rust-version.workspace = true
 [dependencies]
 publisher = { path = "../publisher" }
 artifact-store = { path = "../artifact-store" }
-artifact-protocol = { path = "../artifact-protocol" }
 work-source = { path = "../work-source" }
 publication-target = { path = "../publication-target" }
 notification-delivery = { path = "../notification-delivery" }

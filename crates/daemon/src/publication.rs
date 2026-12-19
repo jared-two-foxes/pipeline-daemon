@@ -1,20 +1,15 @@
 //! Map a durable execution output to review policy.
-use artifact_protocol::PublicationReceipt;
+
 use pipeline_core::{
     diagnostics::{Stage, Trace},
-    queue::{Job, State},
+    queue::{AttemptOutcome, Job, ReviewStatus},
 };
 use publication_target::{State as PullState, Target};
 
-pub fn reconcile(
-    job: &Job,
-    enabled: bool,
-    detail: String,
-    trace: &mut Trace,
-) -> (State, String, Option<u64>, Option<PublicationReceipt>) {
+pub fn reconcile(job: &Job, enabled: bool, detail: String, trace: &mut Trace) -> AttemptOutcome {
     trace.start(Stage::Publication);
-    let blocked = |reason: String| (State::Blocked, reason, None, None);
-    let Some(output) = job.outputs.last().filter(|o| o.pending) else {
+    let blocked = AttemptOutcome::Blocked;
+    let Some(output) = job.pending_output() else {
         return blocked("Missing pending output".into());
     };
     let store = artifact_store::Store::from_env();
@@ -38,20 +33,19 @@ pub fn reconcile(
             Ok(Some(pr)) => (pr.state, pr.number, None),
             Err(e) => {
                 eprintln!("Job {}: looking up the pull request failed: {e:#}", job.id);
-                return (State::Done, detail, None, None);
+                return AttemptOutcome::Completed(detail);
             }
-            Ok(None) => return (State::Done, detail, None, None),
+            Ok(None) => return AttemptOutcome::Completed(detail),
         }
     };
-    let (state, status) = match pr_state {
-        PullState::Open => (State::AwaitingReview, "open"),
-        PullState::Merged => (State::Done, "merged"),
-        PullState::Closed => (State::Done, "closed without merge"),
+    let status = match pr_state {
+        PullState::Open => ReviewStatus::Open,
+        PullState::Merged => ReviewStatus::Merged,
+        PullState::Closed => ReviewStatus::Closed,
     };
-    (
-        state,
-        format!("PR #{number} {status}"),
-        Some(number),
+    AttemptOutcome::PullRequest {
+        number,
+        status,
         receipt,
-    )
+    }
 }

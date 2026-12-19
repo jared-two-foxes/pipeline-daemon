@@ -2,12 +2,8 @@
 //! container image and drives `pi` through the delivery-pipeline skills.
 
 mod composition;
-mod migrations;
 mod request;
-mod rust_tools;
-mod service_manifest;
 mod supervisor;
-mod tools;
 
 use anyhow::{bail, Context, Result};
 use delivery_adapter::Checked;

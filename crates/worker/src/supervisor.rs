@@ -1,4 +1,4 @@
-use crate::{capture, service_manifest, sha, Checked, Job};
+use crate::{capture, sha, Checked, Job};
 use anyhow::{bail, ensure, Context, Result};
 use execution_protocol::event::{EventWriter, Producer};
 use execution_protocol::{
@@ -14,7 +14,7 @@ use publication_target::Target;
 use std::{env, fs, path::PathBuf, process::Command};
 
 use execution_protocol::lifecycle::Release;
-use runtime_manager::{Options, PostgresSpec, Runtime};
+use runtime_manager::{Options, Runtime};
 use workspace_manager::Lease;
 
 /// Hold the checkout until the runtime is gone and the artifact has been captured.
@@ -117,8 +117,8 @@ pub fn execute(
         .prepare(&mut job, input.feedback.is_some())?;
     emit(Observation::Checkpoint(Checkpoint::CheckoutPrepared));
     emit(Observation::Stage(Stage::Provisioning));
-    let mut service_spec =
-        service_manifest::load(&work.join("repo"), &job.baseline, job.config.clone())?;
+    let environment_manager::Plan { environment, postgres } =
+        environment_manager::resolve(&work.join("repo"), &job.baseline, job.config.clone())?;
     let report_path = work.join(WORKER_FILE);
     let result = work.join("result.json");
     // Clear previous outcomes and any sensitive files left by pre-protocol workers.
@@ -136,19 +136,12 @@ pub fn execute(
         }
     }
     clear_input_request(&work.join("repo"))?;
-    let migrations = service_spec
-        .postgres
-        .as_mut()
-        .and_then(|pg| pg.migrations.take());
     let prepared = crate::request::Prepared {
         version: request.version,
         dispatch_id: request.dispatch_id,
         workspace: request.workspace,
         policy: request.policy,
-        environment: crate::request::Environment {
-            tools: service_spec.tools,
-            migrations,
-        },
+        environment,
         workload: Workload::DeliveryPipeline(crate::request::Delivery {
             input,
             design_model: design_model.into(),
@@ -159,10 +152,6 @@ pub fn execute(
         }),
     };
     let payload = prepared.encode()?;
-    let postgres = service_spec.postgres.map(|pg| PostgresSpec {
-        database: pg.database,
-        allow_create_database: pg.allow_create_database,
-    });
     let options = Options {
         workspace: &work,
         image: &image,

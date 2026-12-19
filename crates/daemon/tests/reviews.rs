@@ -1,5 +1,5 @@
 #![cfg(unix)]
-use pipeline_core::queue::{Queue, State};
+use pipeline_core::queue::{Queue, State,AttemptOutcome,ReviewStatus};
 use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
@@ -23,9 +23,10 @@ esac
     let queue = Queue::from_env().unwrap();
     for (repository, ticket) in [("owner/first", "SA-1"), ("owner/second", "SA-2")] {
         let id = queue.submit(repository, "main", "linear", ticket).unwrap();
-        assert_eq!(queue.claim().unwrap().unwrap().id, id);
+        let claim=queue.claim().unwrap().unwrap();
+        assert_eq!(claim.id, id);
         queue
-            .record_outcome(id, State::AwaitingReview, "open".into(), Some(1))
+            .record_outcome(&claim, AttemptOutcome::PullRequest{number:1,status:ReviewStatus::Open,receipt:None})
             .unwrap();
     }
     let run = |args: &[&str]| {

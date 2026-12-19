@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+environment-manager = { path = "../environment-manager" }
 runtime-manager = { path = "../runtime-manager" }
 workspace-manager = { path = "../workspace-manager" }
 publisher = { path = "../publisher" }

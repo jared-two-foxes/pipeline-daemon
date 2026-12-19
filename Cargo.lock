@@ -129,6 +129,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "continuation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "serde",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -166,6 +175,18 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
+name = "environment-manager"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pipeline-core",
+ "runtime-manager",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "errno"
@@ -533,6 +554,7 @@ dependencies = [
  "anyhow",
  "artifact-store",
  "delivery-adapter",
+ "environment-manager",
  "execution-host",
  "execution-protocol",
  "pipeline-core",
@@ -649,8 +671,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "artifact-protocol",
- "getrandom 0.4.3",
+ "continuation",
  "notification-delivery",
+ "queue-store",
  "serde",
  "serde_json",
  "tempfile",
@@ -664,7 +687,6 @@ name = "pipeline-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "artifact-protocol",
  "artifact-store",
  "dotenvy",
  "execution-protocol",
@@ -717,6 +739,16 @@ dependencies = [
  "artifact-protocol",
  "artifact-store",
  "publication-target",
+]
+
+[[package]]
+name = "queue-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,20 +1,14 @@
 //! Typed handoffs before and after checkout and environment resolution.
+use environment_manager::Environment;
 use execution_protocol::ExecutionRequest;
 use pipeline_core::{
-    config::{Config, Migrations, Tools},
+    config::Config,
     delivery::{DeliveryInput, Workload},
 };
 use serde::{Deserialize, Serialize};
 
 pub type Submitted = ExecutionRequest<Option<Config>, Workload<DeliveryInput>>;
 pub type Prepared = ExecutionRequest<Environment, Workload<Delivery>>;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Environment {
-    pub tools: Tools,
-    pub migrations: Option<Migrations>,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

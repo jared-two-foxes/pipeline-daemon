@@ -6,7 +6,7 @@ use pipeline_core::{
     decisions::token,
     diagnostics::{Stage, Trace},
     input::{ANSWER_ENV, NEEDS_INPUT_EXIT, REVIEW_ENV},
-    queue::{Job, Queue, State},
+    queue::{Job, Queue},
 };
 use std::{
     env,
@@ -18,13 +18,19 @@ pub fn service() -> Result<Service> {
     Ok(Service::new(PathBuf::from(root).join("executions")))
 }
 
+pub enum Step {
+    Verified(String),
+    AwaitingInput(String),
+    Blocked(String),
+}
+
 pub fn dispatch(
     queue: &Queue,
     worker: &Path,
     job: &mut Job,
     publish: bool,
     trace: &mut Trace,
-) -> Result<(State, String)> {
+) -> Result<Step> {
     let service = service()?;
     let reference = RequestRef {
         workspace_id: job.workspace_id.clone(),
@@ -32,9 +38,9 @@ pub fn dispatch(
         repository: job.repository.clone(),
         base: job.base.clone(),
     };
-    let (mut execution, intent) = if let Some(binding) = &job.execution {
+    let mut execution = if let Some(binding) = &job.execution {
         let id = binding.id.clone().try_into().map_err(anyhow::Error::msg)?;
-        (service.open(&id, &reference)?, binding.publish)
+        service.open(&id, &reference)?
     } else {
         trace.start(Stage::Intake);
         job.requirements =
@@ -42,7 +48,7 @@ pub fn dispatch(
         let id: ExecutionId = token()?.try_into().map_err(anyhow::Error::msg)?;
         let handle = service.submit(&id, &reference)?;
         queue.bind_execution(job, id.as_str().to_owned(), publish)?;
-        (handle, publish)
+        handle
     };
     execution.recover_interrupted()?;
     let pending = job.pending_ids();
@@ -94,13 +100,13 @@ pub fn dispatch(
             artifact_store::Store::from_env()
                 .load(artifact)
                 .and_then(|m| publisher::validate(&m, &job.repository, &job.base, &job.ticket))
-                .and_then(|()| queue.save_output(job, artifact.clone(), intent))
+                .and_then(|()| queue.save_output(job, artifact.clone()))
                 .context("Artifact handoff failed")?;
-            (State::Done, format!("Execution completed{suffix}"))
+            Step::Verified(format!("Execution completed{suffix}"))
         }
-        ExecutionState::AwaitingInput { question } => (State::AwaitingInput, question.clone()),
-        ExecutionState::Failed { reason } => (State::Blocked, format!("{reason}{suffix}")),
-        ExecutionState::Cancelled => (State::Blocked, format!("Workload cancelled{suffix}")),
+        ExecutionState::AwaitingInput { question } => Step::AwaitingInput(question.clone()),
+        ExecutionState::Failed { reason } => Step::Blocked(format!("{reason}{suffix}")),
+        ExecutionState::Cancelled => Step::Blocked(format!("Workload cancelled{suffix}")),
         _ => anyhow::bail!("Execution has no confirmed result"),
     })
 }
