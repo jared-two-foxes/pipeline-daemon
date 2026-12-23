@@ -42,11 +42,15 @@ def assert_summary(repo, feature, reference):
 
 def verify(repo, feature):
     assert_summary(repo, feature, DESIGN_REF)
+    stored = json.loads(subprocess.check_output(
+        ["scaffold", "list", "--feature", feature], cwd=repo,
+    ))["feature"]
+    assert stored["design_ref"] == DESIGN_REF
+    assert stored["context"] == CONTEXT
     state = json.loads(subprocess.check_output(
-        ["node", "/opt/delivery/verification.mjs", "state", feature], cwd=repo,
+        ["node", "/opt/delivery/verification.mjs", "step", feature, "worker-smoke", git(repo, "rev-parse", "HEAD")], cwd=repo,
     ))
-    assert state["design_ref"] == DESIGN_REF, state["design_ref"]
-    assert state["context"] == CONTEXT
+    assert state["stage"] == "prepare" and state["skill"] == "init-feature"
 
 
 with tempfile.TemporaryDirectory() as root:
@@ -89,7 +93,7 @@ with tempfile.TemporaryDirectory() as root:
     )
     assert_summary(repo, "SMOKE-4", explicit)
     result = subprocess.run(
-        ["node", "/opt/delivery/verification.mjs", "state", "SMOKE-4"],
+        ["node", "/opt/delivery/verification.mjs", "step", "SMOKE-4", "worker-smoke", git(repo, "rev-parse", "HEAD")],
         cwd=repo, capture_output=True,
     )
     assert result.returncode != 0
