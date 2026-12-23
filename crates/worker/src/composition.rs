@@ -124,7 +124,7 @@ exit 1"#,
                     "node",
                     r#"case "$2" in
 decisions) printf '["%s"]\n' "$6" ;;
-state) cat ../state.json ;;
+step) cat ../step.json ;;
 verify) cat ../verified.json ;;
 last-checkpoint) git rev-parse HEAD ;;
 *) exit 1 ;;
@@ -189,7 +189,10 @@ esac"#,
             })
             .to_string(),
         )?;
-        fs::write("state.json", "null")?;
+        fs::write(
+            "step.json",
+            r#"{"stage":"prepare","skill":"init-feature","objective":"Prepare the design"}"#,
+        )?;
         let invoke = |report: &mut ExecutionResult<Checked>, decisions: serde_json::Value| {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version":"1","dispatch_id":"a".repeat(32),
@@ -217,14 +220,7 @@ esac"#,
         // Simulate a subsequent invocation with a retained, checked feature.
         pipeline_core::input::clear_input_request(&repo)?;
         let head = commit()?;
-        fs::write(
-            "state.json",
-            serde_json::json!({
-                "branch":"feature", "base":baseline, "workflow":{"phase":"implement"},
-                "validation":{"status":"checked"}
-            })
-            .to_string(),
-        )?;
+        fs::write("step.json", r#"{"stage":"verify"}"#)?;
         let verified = serde_json::json!({
             "ticket":"SA-1", "branch":"feature", "baseline":baseline,
             "head":head, "status":"checked", "evidence":"fixture", "checks":[]
