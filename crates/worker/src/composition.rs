@@ -115,7 +115,11 @@ mod tests {
                 ("cp", "exit 0"),
                 (
                     "pi",
-                    r#"cat >/dev/null
+                    r#"cat > ../prompt
+if grep -q '^/skill:feature-delivery ' ../prompt; then
+    echo implement >> ../calls
+    exit 0
+fi
 mkdir -p .scaffold
 echo 'Which fixtures?' > .scaffold/needs-input.md
 exit 1"#,
@@ -123,9 +127,17 @@ exit 1"#,
                 (
                     "node",
                     r#"case "$2" in
-decisions) printf '["%s"]\n' "$6" ;;
-step) cat ../step.json ;;
-verify) cat ../verified.json ;;
+decisions)
+    if grep -q '^implement$' ../calls; then printf '["%s"]\n' "$6"; else echo '[]'; fi ;;
+step)
+    if test -f ../expected && grep -q revision ../expected; then
+        test "$#" = 6 && test "$6" = revision || exit 1
+        echo '{"stage":"execute","skill":"feature-delivery","objective":"Revise"}'
+    else
+        test "$#" = 5 || exit 1
+        cat ../step.json
+    fi ;;
+verify) echo verify >> ../calls; cat ../verified.json ;;
 last-checkpoint) git rev-parse HEAD ;;
 *) exit 1 ;;
 esac"#,
@@ -193,13 +205,15 @@ esac"#,
             "step.json",
             r#"{"stage":"prepare","skill":"init-feature","objective":"Prepare the design"}"#,
         )?;
-        let invoke = |report: &mut ExecutionResult<Checked>, decisions: serde_json::Value| {
+        let invoke = |report: &mut ExecutionResult<Checked>,
+                      decisions: serde_json::Value,
+                      feedback: Option<&str>| {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version":"1","dispatch_id":"a".repeat(32),
                 "workspace":{"repository":"owner/repo","base":"main"},
                 "policy":{"timeout_seconds":3600},"environment":{"tools":{}},
                 "workload":{"delivery_pipeline":{
-                    "input":{"ticket":"SA-1","source":"linear","requirements":"Build fixtures","decisions":decisions},
+                    "input":{"ticket":"SA-1","source":"linear","requirements":"Build fixtures","decisions":decisions,"feedback":feedback},
                     "branch":"feature","baseline":baseline,
                     "design_model":"design","implementation_model":"implementation"
                 }}
@@ -207,9 +221,13 @@ esac"#,
             execute(&work, crate::request::Prepared::read(&bytes[..])?, report)
         };
         let mut report = ExecutionResult::default();
-        let question = invoke(&mut report, serde_json::json!({"pending":[],"nonce":""}))
-            .unwrap_err()
-            .downcast::<NeedsInput>()?;
+        let question = invoke(
+            &mut report,
+            serde_json::json!({"pending":[],"nonce":""}),
+            None,
+        )
+        .unwrap_err()
+        .downcast::<NeedsInput>()?;
         assert_eq!(question.0, "Which fixtures?");
         assert!(matches!(
             report.outcome,
@@ -226,18 +244,39 @@ esac"#,
             "head":head, "status":"checked", "evidence":"fixture", "checks":[]
         });
         fs::write("verified.json", verified.to_string())?;
-        let mut report = ExecutionResult::default();
-        invoke(
-            &mut report,
-            serde_json::json!({
-                "pending":[{"id":7,"reference":"c".repeat(32),"answer":"Use one tenant"}],
-                "nonce":"b".repeat(32)
-            }),
-        )?;
-        let ExecutionOutcome::Reported(Outcome::Completed(checked)) = report.outcome else {
-            panic!("expected checked result");
-        };
-        assert_eq!(serde_json::to_value(checked)?, verified);
+        let empty = serde_json::json!({"pending":[],"nonce":""});
+        let pending = serde_json::json!({
+            "pending":[{"id":7,"reference":"c".repeat(32),"answer":"Use one tenant"}],
+            "nonce":"b".repeat(32)
+        });
+        for (decisions, feedback, expected_prompt) in [
+            (empty.clone(), None, None),
+            (empty, Some("Fix fixtures"), Some("Fix fixtures")),
+            (pending, None, Some("Use one tenant")),
+        ] {
+            fs::write("calls", "")?;
+            fs::write(
+                "expected",
+                if expected_prompt.is_some() {
+                    "revision"
+                } else {
+                    "verify"
+                },
+            )?;
+            let mut report = ExecutionResult::default();
+            invoke(&mut report, decisions, feedback)?;
+            let ExecutionOutcome::Reported(Outcome::Completed(checked)) = report.outcome else {
+                panic!("expected checked result");
+            };
+            assert_eq!(serde_json::to_value(checked)?, verified);
+            let calls = fs::read_to_string("calls")?;
+            if let Some(text) = expected_prompt {
+                assert_eq!(calls, "implement\nverify\n");
+                assert!(fs::read_to_string("prompt")?.contains(text));
+            } else {
+                assert_eq!(calls, "verify\n");
+            }
+        }
         assert_eq!(
             capture(git(&repo).args(["bundle", "list-heads", "../checked.bundle"]))?,
             format!("{head} refs/heads/feature")
