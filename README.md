@@ -11,7 +11,7 @@
 
 See [Production deployment](deploy/README.md) for the Compose stack, HTTPS, WSL setup and recovery.
 
-A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from one of two sources, Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. A small Node adapter calls delivery-pipeline's existing evidence verifier.
+A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from one of two sources, Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. The worker asks delivery-pipeline for its next step and verifies the result through its public delivery API.
 
 ## Try one ticket
 
@@ -27,6 +27,10 @@ Before either skill runs, the worker waits up to 60 seconds for Pi to expose `mc
 For Linear work, export a read-only `LINEAR_API_KEY`. Export the keys for the selected Pi and independent review providers. The launcher forwards `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `OPENCODE_API_KEY` when set. Authenticate host Git for private clones. For optional publication, authenticate host Git and `gh`, then append `--publish`. GitHub write credentials stay on the host.
 
 ### Build and inspect the worker
+
+Build against a delivery-pipeline revision that includes `src/delivery.mjs`
+and the `delivery_next` tool. Deploy that revision first. The worker smoke test
+exercises the step contract during image construction.
 
 Each invocation of `./build-worker.sh` resolves the current `delivery-pipeline` main branch to a commit before Docker checks its cache. Rebuild to pick up upstream changes. An existing image stays on the commit it was built with.
 

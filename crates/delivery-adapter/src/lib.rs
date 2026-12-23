@@ -12,30 +12,26 @@ use std::{fs, path::Path, process::Command};
 use workload_protocol::{Outcome, Workload, Workspace};
 
 #[derive(Deserialize)]
-struct Feature {
-    branch: String,
-    base: String,
-    workflow: Workflow,
-    validation: Option<Validation>,
+#[serde(tag = "stage", rename_all = "lowercase")]
+enum Step {
+    Prepare { skill: String, objective: String },
+    Execute { skill: String, objective: String },
+    Verify,
 }
 
-#[derive(Deserialize)]
-struct Workflow {
-    phase: String,
-}
-
-#[derive(Deserialize)]
-struct Validation {
-    status: String,
-}
-
-fn read_feature(checkout: &Path, ticket: &str) -> Result<Option<Feature>> {
-    let summary = capture(
-        Command::new("node")
-            .args(["/opt/delivery/verification.mjs", "state", ticket])
-            .current_dir(checkout),
-    )?;
-    Ok(serde_json::from_str(&summary)?)
+fn next_step(checkout: &Path, job: &DeliveryJob, revision: bool) -> Result<Step> {
+    let mut command = Command::new("node");
+    command.current_dir(checkout).args([
+        "/opt/delivery/verification.mjs",
+        "step",
+        &job.ticket,
+        &job.branch,
+        &job.baseline,
+    ]);
+    if revision {
+        command.arg("revision");
+    }
+    Ok(serde_json::from_str(&capture(&mut command)?)?)
 }
 
 /// Extra instructions for the skill prompt. Operator and reviewer text is data, not instructions.
@@ -197,60 +193,43 @@ impl DeliveryPipeline<'_> {
             review.as_deref(),
             input.requirements.as_str(),
         );
-        let design_objective = "Prepare or resume the design from the requirements supplied below.";
         decisions.reconcile(checkout, &job, retained_input)?;
-        let mut feature = read_feature(checkout, &job.ticket)?;
-        if let Some(existing) = &feature {
-            ensure!(
-                existing.branch == job.branch && existing.base == job.baseline,
-                "Existing feature has a different branch or baseline"
-            );
-        } else {
-            ensure!(
-                capture(git(checkout).args(["rev-parse", "HEAD"]))? == job.baseline,
-                "Existing commits have no compatible Scaffold feature"
-            );
-        }
-        if feature
-            .as_ref()
-            .is_none_or(|state| state.workflow.phase == "design")
-        {
+        let mut step = next_step(
+            checkout,
+            &job,
+            review.is_some() || !decisions.0.pending.is_empty(),
+        )?;
+        if let Step::Prepare { skill, objective } = &step {
             let planning = run_skill_or_ask(
                 checkout,
                 &job,
                 design_model,
-                "init-feature",
-                design_objective,
+                skill,
+                objective,
                 &decisions.prompt(&notes)?,
             );
             let acknowledged = decisions.reconcile(checkout, &job, retained_input);
             planning?;
             acknowledged?;
-            feature = read_feature(checkout, &job.ticket)?;
+            step = next_step(
+                checkout,
+                &job,
+                review.is_some() || !decisions.0.pending.is_empty(),
+            )?;
         }
-        let feature = feature.filter(|state| {
-            state.branch == job.branch
-                && state.base == job.baseline
-                && state.workflow.phase == "implement"
-        });
-        let Some(feature) = feature else {
-            anyhow::bail!("No prepared Scaffold feature. Inspect the worker output.");
-        };
+        ensure!(
+            !matches!(step, Step::Prepare { .. }),
+            "Delivery preparation incomplete. Inspect the worker output."
+        );
         emit(Observation::Checkpoint(Checkpoint::DesignPrepared));
-        // A revision always runs the skill: validation from before the new commits no longer applies.
-        if !decisions.0.pending.is_empty()
-            || review.is_some()
-            || !feature
-                .validation
-                .is_some_and(|state| matches!(state.status.as_str(), "checked" | "verified"))
-        {
+        if let Step::Execute { skill, objective } = &step {
             emit(Observation::Stage(Stage::Execution));
             let delivery = run_skill_or_ask(
                 checkout,
                 &job,
                 implementation_model,
-                "feature-delivery",
-                "Implement the prepared Scaffold feature and run final feature checks.",
+                skill,
+                objective,
                 &decisions.prompt(&notes)?,
             );
             report_checkpoint(checkout, &job, emit);

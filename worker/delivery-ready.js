@@ -60,12 +60,12 @@ export default function deliveryReady(pi) {
     const deadline = performance.now() + 60_000;
     while (true) {
       const active = pi.getActiveTools();
-      if (active.includes("mcp__delivery__scaffold_tasks") && active.includes(requestTool)) {
+      if (active.includes("mcp__delivery__scaffold_tasks") && active.includes("mcp__delivery__delivery_next") && active.includes(requestTool)) {
         return { action: "continue" };
       }
       if (performance.now() >= deadline) {
         console.error(
-          "Delivery MCP scaffold_tasks or request_human_input unavailable after 60s. Check Pi startup errors and",
+          "Delivery MCP scaffold_tasks, delivery_next or request_human_input unavailable after 60s. Check Pi startup errors and",
           process.env.PI_DELIVERY_MCP_SERVER,
         );
         // Consume the prompt and let Pi dispose of its subprocesses normally.

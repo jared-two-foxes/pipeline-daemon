@@ -22,7 +22,7 @@ test("waits for delivery in this session even when other MCP tools are active", 
   let calls = 0;
   const input = session(() => ++calls === 1
     ? ["mcp__other__scaffold_tasks"]
-    : ["mcp__delivery__scaffold_tasks", "request_human_input"]);
+    : ["mcp__delivery__scaffold_tasks", "mcp__delivery__delivery_next", "request_human_input"]);
   assert.equal((await input()).action, "continue");
   assert.equal(calls, 2);
 });

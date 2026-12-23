@@ -192,10 +192,12 @@ impl Trace {
                 Checkout,
                 "The submitted configuration differs from the retained checkout",
             )
-        } else if text.contains("no prepared scaffold feature") {
+        } else if text.contains("delivery preparation incomplete")
+            || text.contains("no prepared scaffold feature")
+        {
             (
                 Planning,
-                "Scaffold did not produce an implementation-ready feature",
+                "Delivery preparation did not produce an implementation-ready feature",
             )
         } else if text.contains("docker exited with exit status: 124") {
             (self.stage, "The worker exceeded its time limit")
@@ -309,6 +311,20 @@ mod tests {
         let attempt = trace.finish(1, State::Blocked, "exit status: 1", 2);
         assert_eq!(attempt.stage, Stage::Publication);
         assert!(attempt.recovery.unwrap().contains("GitHub"));
+    }
+
+    #[test]
+    fn both_worker_generations_report_incomplete_preparation_as_planning() {
+        for message in [
+            "No prepared Scaffold feature",
+            "Delivery preparation incomplete",
+        ] {
+            let mut trace = Trace::default();
+            trace.hint(message);
+            let attempt = trace.finish(1, State::Blocked, "exit status: 1", 1);
+            assert_eq!(attempt.stage, Stage::Planning);
+            assert!(attempt.reason.contains("implementation-ready"));
+        }
     }
 
     #[test]
