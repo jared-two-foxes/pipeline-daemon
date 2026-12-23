@@ -77,24 +77,49 @@ fn run_skill_or_ask(
 }
 
 fn run_pi(command: &mut Command, model: &str, prompt: &str) -> Result<()> {
-    use std::{io::Write, process::Stdio};
+    command.args(["--no-session", "--model", model, "-p"]);
+    send_prompt(command, prompt, "Pi")
+}
 
-    // A batch of valid answers can exceed Linux's per-argument limit.
-    // Pi reads the initial prompt through EOF in print mode.
+// Prompts and decision batches can exceed the OS argument limit.
+fn send_prompt(command: &mut Command, prompt: &str, program: &str) -> Result<()> {
+    use std::{io::Write, process::Stdio};
     let mut child = command
-        .args(["--no-session", "--model", model, "-p"])
         .stdin(Stdio::piped())
         .spawn()
-        .context("Starting Pi")?;
+        .with_context(|| format!("Starting {program}"))?;
     let sent = child
         .stdin
         .take()
-        .expect("piped Pi input")
+        .expect("piped input")
         .write_all(prompt.as_bytes());
-    // Reap Pi even if it closed the pipe before reading the entire prompt.
-    let status = child.wait().context("Waiting for Pi")?;
-    ensure!(status.success(), "Pi exited with {status}");
-    sent.context("Sending the skill prompt to Pi")
+    let status = child
+        .wait()
+        .with_context(|| format!("Waiting for {program}"))?;
+    ensure!(status.success(), "{program} exited with {status}");
+    sent.with_context(|| format!("Sending prompt to {program}"))
+}
+
+fn run_engine(checkout: &Path, job: &DeliveryJob, model: &str, notes: &str) -> Result<()> {
+    let mut command = Command::new("node");
+    command.current_dir(checkout).args([
+        "/opt/delivery/verification.mjs",
+        "run",
+        &job.ticket,
+        &job.branch,
+        &job.baseline,
+        model,
+    ]);
+    let context = format!(
+        "The configured repository is {}. The operator authorizes in-scope local delivery. \
+         The supervisor owns publication. If a human decision is needed, call request_human_input \
+         alone with one self-contained question and no secrets, then stop.{notes}",
+        job.repository
+    );
+    finish_skill(
+        checkout,
+        send_prompt(&mut command, &context, "Delivery Engine"),
+    )
 }
 
 // Best effort only. Reading progress must never replace the original failure
@@ -188,6 +213,7 @@ impl DeliveryPipeline<'_> {
         emit(Observation::Stage(Stage::Planning));
         let answer = input.answer;
         let review = input.feedback;
+        let base_notes = notes(answer.as_deref(), None, input.requirements.as_str());
         let notes = notes(
             answer.as_deref(),
             review.as_deref(),
@@ -224,13 +250,29 @@ impl DeliveryPipeline<'_> {
         emit(Observation::Checkpoint(Checkpoint::DesignPrepared));
         if let Step::Execute { skill, objective } = &step {
             emit(Observation::Stage(Stage::Execution));
-            let delivery = run_skill_or_ask(
+            let context = decisions.prompt(&notes)?;
+            // A revision is external input. Apply it before trusting any retained pass.
+            if review.is_some() || !decisions.0.pending.is_empty() {
+                let revision = run_skill_or_ask(
+                    checkout,
+                    &job,
+                    implementation_model,
+                    skill,
+                    objective,
+                    &context,
+                );
+                let acknowledged = decisions.reconcile(checkout, &job, retained_input);
+                if revision.is_err() || acknowledged.is_err() {
+                    report_checkpoint(checkout, &job, emit);
+                }
+                revision?;
+                acknowledged?;
+            }
+            let delivery = run_engine(
                 checkout,
                 &job,
                 implementation_model,
-                skill,
-                objective,
-                &decisions.prompt(&notes)?,
+                &decisions.prompt(&base_notes)?,
             );
             report_checkpoint(checkout, &job, emit);
             let acknowledged = decisions.reconcile(checkout, &job, retained_input);

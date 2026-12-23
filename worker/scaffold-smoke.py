@@ -61,6 +61,12 @@ with tempfile.TemporaryDirectory() as root:
         cwd=repo, input=raw, stdout=subprocess.DEVNULL, check=True,
     )
     verify(repo, "SMOKE-1")
+    result = subprocess.run(
+        ["node", "/opt/delivery/verification.mjs", "run", "SMOKE-1", "worker-smoke",
+         git(repo, "rev-parse", "HEAD"), "unused"], cwd=repo, input=b"", capture_output=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert b'"kind":"handoff"' in result.stderr and b'"kind":"prepare-design"' in result.stderr, result.stderr
 
 with tempfile.TemporaryDirectory() as root:
     repo = Path(root)

@@ -11,7 +11,7 @@
 
 See [Production deployment](deploy/README.md) for the Compose stack, HTTPS, WSL setup and recovery.
 
-A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from one of two sources, Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker loads the existing `init-feature` and `feature-delivery` skills from delivery-pipeline. The worker asks delivery-pipeline for its next step and verifies the result through its public delivery API.
+A standalone Rust prototype that runs one unit of work through Pi in Docker. Work comes from one of two sources, Linear issues (the default) or requirements documents kept in a local directory. The Rust supervisor keeps a checkout and Scaffold state per ticket, and can publish the checked commit as a draft PR. The worker requires a delivery-pipeline revision exporting `runDeliverySessions`. It prepares the feature with `init-feature` and launches fresh Pi sessions for implementation, recovery and final checks. The worker asks delivery-pipeline for its next step and verifies the result through its public delivery API.
 
 ## Try one ticket
 
@@ -50,7 +50,7 @@ export REVIEW_MODEL='REVIEW-PROVIDER/REVIEW-MODEL'
 cargo run --locked -p linear-ticket-worker -- run OWNER/REPO main SA-123
 ```
 
-`IMPLEMENTATION_MODEL` selects the Pi model for `feature-delivery`. The optional positional Pi model selects the design model and is also the implementation fallback when the environment variable is unset. When only the environment variable is supplied, both phases use it.
+`IMPLEMENTATION_MODEL` selects the Pi model for implementation, recovery and final checks. The optional positional Pi model selects the design model and is also the implementation fallback when the environment variable is unset. When only the environment variable is supplied, both phases use it.
 
 `REVIEW_MODEL` sets the default for independent reviews. For new task reviews, the worker routes nonempty review requirements to this model. Delivery-pipeline can still use an explicit tool-level selection or a retained model on a continuation. When the environment variable is unset, the existing review defaults and routing apply. Set the keys for both providers before running.
 
