@@ -100,8 +100,23 @@ fn send_prompt(command: &mut Command, prompt: &str, program: &str) -> Result<()>
     sent.with_context(|| format!("Sending prompt to {program}"))
 }
 
-fn run_engine(checkout: &Path, job: &DeliveryJob, model: &str, notes: &str) -> Result<()> {
+fn engine_command(policy: Option<&pipeline_core::config::DeliveryPolicy>) -> Result<Command> {
     let mut command = Command::new("node");
+    command.env_remove("DELIVERY_POLICY");
+    if let Some(policy) = policy {
+        command.env("DELIVERY_POLICY", serde_json::to_string(policy)?);
+    }
+    Ok(command)
+}
+
+fn run_engine(
+    policy: Option<&pipeline_core::config::DeliveryPolicy>,
+    checkout: &Path,
+    job: &DeliveryJob,
+    model: &str,
+    notes: &str,
+) -> Result<()> {
+    let mut command = engine_command(policy)?;
     command.current_dir(checkout).args([
         "/opt/delivery/verification.mjs",
         "run",
@@ -162,6 +177,7 @@ pub struct DeliveryJob {
 }
 
 pub struct DeliveryPipeline<'a> {
+    pub policy: Option<pipeline_core::config::DeliveryPolicy>,
     pub retained_input: &'a dyn Fn(u64),
     pub emit: &'a dyn Fn(Observation),
     pub design_model: &'a str,
@@ -189,6 +205,7 @@ impl Workload for DeliveryPipeline<'_> {
 impl DeliveryPipeline<'_> {
     fn deliver(self, workspace: Workspace<'_>) -> Result<Checked> {
         let Self {
+            policy,
             retained_input,
             emit,
             design_model,
@@ -269,6 +286,7 @@ impl DeliveryPipeline<'_> {
                 acknowledged?;
             }
             let delivery = run_engine(
+                policy.as_ref(),
                 checkout,
                 &job,
                 implementation_model,
@@ -287,7 +305,7 @@ impl DeliveryPipeline<'_> {
         }
         emit(Observation::Stage(Stage::Verification));
         let checked: Checked = serde_json::from_str(&capture(
-            Command::new("node")
+            engine_command(policy.as_ref())?
                 .args([
                     "/opt/delivery/verification.mjs",
                     "verify",

@@ -98,6 +98,30 @@ submission. Retries, operator answers and review revisions reuse the snapshot.
 Keep secrets out of the manifest. The local status command shows the settings,
 and the daemon passes them to the supervisor as an argument.
 
+You can also include a delivery policy in the submitted config. This example
+expects a project with a test named `checkout_rejects_expired_token`. Adjust the
+commands, literal output marker and branches for the repository.
+
+```yaml
+version: 1
+delivery:
+  approval: required
+  defaultBranch: main
+  protectedBranches: [release]
+  buildCommand: [cargo, build, --locked]
+  testCommand: [cargo, test, --locked]
+  testSuccessPattern: 'test checkout_rejects_expired_token ... ok'
+  maxRetries: 0
+  maxRecoveries: 2
+```
+
+Only an operator submission can supply `delivery`. A repository manifest
+containing that key is rejected. Commands run in the worker. They are argument
+arrays, so specify each argument separately. Setting a budget never authorizes
+a retry or waives approval. The worker does not supply a retry receipt.
+The recovery budget applies to one engine run. Without a delivery policy,
+the existing skill sessions handle validation and checkpoint recovery.
+
 The supervisor uses the following rules when preparing the checkout.
 
 1. A submitted config replaces the entire `.daemon/services.yml` for that job.

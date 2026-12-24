@@ -39,6 +39,7 @@ pub(crate) fn execute(
     );
     ensure!(
         job.workspace_id == request.workspace.id
+            && job.config.as_ref().and_then(|c| c.delivery()) == delivery.policy.as_ref()
             && job.repository == request.workspace.repository
             && job.base == request.workspace.base
             && job.ticket == delivery.input.ticket
@@ -60,6 +61,7 @@ pub(crate) fn execute(
         }
     };
     let adapter = DeliveryPipeline {
+        policy: delivery.policy,
         retained_input: &retained_input,
         emit: &emit,
         design_model: &delivery.design_model,
@@ -127,6 +129,9 @@ exit 1"#,
                 (
                     "node",
                     r#"case "$2" in
+run|verify) printf '%s' "$DELIVERY_POLICY" | grep -q '"testSuccessPattern":"fixture passed"' ;;
+esac
+case "$2" in
 decisions)
     if grep -q '^implement$' ../calls; then printf '["%s"]\n' "$6"; else echo '[]'; fi ;;
 step)
@@ -197,9 +202,15 @@ esac"#,
             capture(git(&repo).args(["rev-parse", "HEAD"]))
         };
         let baseline = commit()?;
+        let policy = serde_json::json!({
+            "defaultBranch":"main", "protectedBranches":[], "approval":"required",
+            "buildCommand":["build"], "testCommand":["test"], "testSuccessPattern":"fixture passed",
+            "maxRetries":0, "maxRecoveries":2
+        });
         fs::write(
             "job.json",
             serde_json::json!({
+                "config":{"version":1,"delivery":policy},
                 "repository":"owner/repo", "base":"main", "ticket":"SA-1",
                 "branch":"feature", "baseline":baseline, "requirements":"Build fixtures"
             })
@@ -217,6 +228,7 @@ esac"#,
                 "workspace":{"repository":"owner/repo","base":"main"},
                 "policy":{"timeout_seconds":3600},"environment":{"tools":{}},
                 "workload":{"delivery_pipeline":{
+                    "policy":policy,
                     "input":{"ticket":"SA-1","source":"linear","requirements":"Build fixtures","decisions":decisions,"feedback":feedback},
                     "branch":"feature","baseline":baseline,
                     "design_model":"design","implementation_model":"implementation"

@@ -145,6 +145,7 @@ pub fn execute(
         policy: request.policy,
         environment,
         workload: Workload::DeliveryPipeline(crate::request::Delivery {
+            policy: job.config.as_ref().and_then(|c| c.delivery()).cloned(),
             input,
             design_model: design_model.into(),
             implementation_model: implementation_model.into(),
