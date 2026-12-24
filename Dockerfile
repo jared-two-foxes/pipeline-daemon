@@ -33,7 +33,7 @@ ENV PATH="/opt/scaffold/bin:/usr/local/cargo/bin:${PATH}" \
     PI_DELIVERY_MCP_SERVER=/opt/delivery/mcp/start.mjs \
     PI_CODING_AGENT_DIR=/opt/pi-agent
 WORKDIR /opt/delivery
-COPY verification.mjs worker/continuation-smoke.mjs ./
+COPY verification.mjs worker/input-request.mjs worker/continuation-smoke.mjs ./
 COPY worker/scaffold-launcher.py worker/scaffold-smoke.py /opt/worker/
 # The worker copies this agent directory to /tmp. pi install would save ../delivery.
 RUN mv /opt/scaffold/bin/scaffold /opt/scaffold/bin/scaffold-real \

@@ -9,11 +9,14 @@ use std::path::Path;
 const PATH: &str = ".daemon/services.yml";
 
 pub(crate) fn load(checkout: &Path, baseline: &str, submitted: Option<Config>) -> Result<WorkerSpec> {
+    let from_repository = submitted.is_none();
     let config = match submitted {
         Some(config) => Some(config),
         None => baseline_file(checkout, baseline, PATH)?
             .map(|text| config::parse(&text)).transpose()?,
     };
+    ensure!(!from_repository || config.as_ref().and_then(Config::delivery).is_none(),
+        "Delivery policy requires submitted config");
     let mut spec = config.map(Config::into_spec).unwrap_or_default();
     if let Some(text) = baseline_file(checkout, baseline, "rust-toolchain.toml")? {
         spec.tools.rust = Some(RustSpec::from_toolchain(&text, spec.tools.rust)?);
@@ -225,6 +228,39 @@ services:
         let worker = serde_json::to_value(plan.environment).unwrap();
         assert_eq!(worker["migrations"]["directory"], "migrations");
         assert!(!worker.to_string().contains("ordna_test"));
+    }
+
+    #[test]
+    fn delivery_requires_operator_submission_and_survives_transport() {
+        let text = "version: 1
+delivery:
+  approval: required
+  defaultBranch: main
+  protectedBranches: [release]
+  buildCommand: [cargo, build]
+  testCommand: [cargo, test]
+  testSuccessPattern: '12 passed'
+  maxRetries: 1
+  maxRecoveries: 2
+";
+        let config = config::parse(text).unwrap();
+        let wire = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&wire).unwrap(), config);
+        assert!(config.delivery().is_some());
+        let root = repo();
+        fs::write(root.path().join(PATH), text).unwrap();
+        let baseline = commit(root.path());
+        assert!(load(root.path(), &baseline, None).is_err());
+        assert!(load(root.path(), &baseline, Some(config)).is_ok());
+        for (key, replacement) in [
+            ("required", "skip"),
+            ("[cargo, test]", "[]"),
+            ("12 passed", ""),
+            ("maxRetries: 1", "maxRetries: -1"),
+            ("maxRecoveries: 2", "maxRecoveries: 65536"),
+        ] {
+            assert!(config::parse(&text.replace(key, replacement)).is_err());
+        }
     }
 
     #[test]

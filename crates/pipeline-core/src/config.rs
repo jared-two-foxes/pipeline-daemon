@@ -91,6 +91,39 @@ struct Manifest {
         skip_serializing_if = "Option::is_none"
     )]
     tools: Option<Tools>,
+    #[serde(default, deserialize_with = "optional_object", skip_serializing_if = "Option::is_none")]
+    delivery: Option<DeliveryPolicy>,
+}
+
+/// Operator-supplied execution settings. The pipeline owns their interpretation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeliveryPolicy {
+    build_command: Vec<String>,
+    test_command: Vec<String>,
+    test_success_pattern: String,
+    default_branch: String,
+    protected_branches: Vec<String>,
+    approval: String,
+    max_retries: u16,
+    max_recoveries: u16,
+}
+
+impl DeliveryPolicy {
+    fn validate(&self) -> Result<()> {
+        let valid = |s: &str| !s.trim().is_empty() && !s.contains('\0');
+        let branch = |s: &String| valid(s) && s.trim() == s;
+        for command in [&self.build_command, &self.test_command] {
+            ensure!(command.first().is_some_and(|s| valid(s))
+                && command.len() <= 64
+                && command.iter().all(|s| !s.is_empty() && s.encode_utf16().count() <= 8192 && !s.contains('\0')), "Invalid delivery command");
+        }
+        ensure!(valid(&self.test_success_pattern) && self.test_success_pattern.encode_utf16().count() <= 512
+            && branch(&self.default_branch)
+            && self.protected_branches.iter().all(branch)
+            && self.approval == "required", "Invalid delivery policy");
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -324,7 +357,7 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
         ensure!(!map.contains_key(&key), "Duplicate key in worker config");
         let value = match next(parser)? {
             Event::MappingStart(0, None) => mapping(parser, depth + 1)?,
-            Event::SequenceStart(0, None) if key == "components" => {
+            Event::SequenceStart(0, None) if matches!(key.as_str(), "components" | "buildCommand" | "testCommand" | "protectedBranches") => {
                 let mut items = Vec::new();
                 loop {
                     match next(parser)? {
@@ -340,8 +373,8 @@ fn mapping(parser: &mut Parser<impl Iterator<Item = char>>, depth: u8) -> Result
                     match value.as_str() {
                         "true" => Value::Bool(true),
                         "false" => Value::Bool(false),
-                        _ if key == "timeout_seconds" => {
-                            Value::from(value.parse::<u64>().context("Invalid timeout")?)
+                        _ if matches!(key.as_str(), "timeout_seconds" | "maxRetries" | "maxRecoveries") => {
+                            Value::from(value.parse::<u64>().context("Invalid numeric setting")?)
                         }
                         "1" => Value::from(1),
                         "16" => Value::from(16),
@@ -394,8 +427,8 @@ impl TryFrom<Manifest> for Config {
 
     fn try_from(manifest: Manifest) -> Result<Self> {
         ensure!(
-            manifest.version == 1 && (manifest.services.is_some() || manifest.tools.is_some()),
-            "Worker config requires version 1 and services or tools"
+            manifest.version == 1 && (manifest.services.is_some() || manifest.tools.is_some() || manifest.delivery.is_some()),
+            "Worker config requires version 1 and services, tools or delivery"
         );
         if let Some(services) = &manifest.services {
             validate_postgres(&services.postgres)?;
@@ -403,11 +436,18 @@ impl TryFrom<Manifest> for Config {
         if let Some(tools) = &manifest.tools {
             tools.validate()?;
         }
+        if let Some(policy) = &manifest.delivery {
+            policy.validate()?;
+        }
         Ok(Self(manifest))
     }
 }
 
 impl Config {
+    pub fn delivery(&self) -> Option<&DeliveryPolicy> {
+        self.0.delivery.as_ref()
+    }
+
     pub fn into_spec(self) -> WorkerSpec {
         WorkerSpec {
             postgres: self.0.services.map(|s| PostgresSpec {

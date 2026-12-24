@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 24
       - name: Test worker extension
-        run: node --test worker/delivery-ready.test.mjs
+        run: node --test worker/*.test.mjs
       - name: Check workload dependency direction
         run: |
           direct=$(cargo tree --locked -p pipeline-daemon --depth 1 --edges normal,build --prefix none)
