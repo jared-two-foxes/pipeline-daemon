@@ -1,7 +1,10 @@
 // Run against the selected delivery package in the image. With no checkpoint
 // or valid receipt these probes must stop before any source operations.
+import { runDeliverySessions } from './src/delivery.mjs';
 import assert from 'node:assert/strict';
 import { executeAndCheckpoint } from './src/tools/execute-and-review/delivery.mjs';
+
+assert.equal(typeof runDeliverySessions, 'function', 'Worker needs the delivery session runner');
 
 async function precheck(args) {
   const result = await executeAndCheckpoint(args, { directory: process.cwd() }, { issueWorkflowOnly: true });

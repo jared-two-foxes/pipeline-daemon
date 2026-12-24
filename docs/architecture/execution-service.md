@@ -37,10 +37,11 @@ The dependency-free [workload protocol](../../crates/workload-protocol/src/lib.r
 
 The [Delivery Pipeline adapter](../../crates/delivery-adapter/src/lib.rs) is the first implementation. It owns model selection inputs, decision transport, Pi setup, session execution and bundle creation.
 Delivery-pipeline chooses the skill and verifies the result through its public
-`src/delivery.mjs` module. The bridge exposes `step`, `decisions`, `last-checkpoint`
-and `verify`. A step requests preparation, execution or verification. One
-preparation session may be followed by one implementation session per worker
-invocation. The host stops if preparation is still required. Pending decisions
+`src/delivery.mjs` module. The bridge exposes `step`, `run`, `decisions`, `last-checkpoint`
+and `verify`. A step requests preparation, execution or verification. After preparation, the `run` operation calls
+`runDeliverySessions` with the ticket, branch and baseline. It starts Pi
+once per assigned action, streams output, and stops on a question marker,
+failure or handoff. Rust validates the marker and controls bundle creation. The host stops if preparation is still required. Pending decisions
 and review revisions force fresh execution. Only successful verification can
 lead to bundle creation. The [worker composition root](../../crates/worker/src/composition.rs) reads the job, constructs the adapter, supplies tool and migration setup to the host and records the typed outcome for the worker process. The worker host has no dependency on those formats. A second workload can use a different output without inventing a ticket or validation record.
 

@@ -137,6 +137,10 @@ step)
         test "$#" = 5 || exit 1
         cat ../step.json
     fi ;;
+run)
+    test "$6" = implementation || exit 1
+    cat > ../context
+    echo engine >> ../calls ;;
 verify) echo verify >> ../calls; cat ../verified.json ;;
 last-checkpoint) git rev-parse HEAD ;;
 *) exit 1 ;;
@@ -245,6 +249,15 @@ esac"#,
         });
         fs::write("verified.json", verified.to_string())?;
         let empty = serde_json::json!({"pending":[],"nonce":""});
+        fs::write(
+            "step.json",
+            r#"{"stage":"execute","skill":"feature-delivery","objective":"Implement"}"#,
+        )?;
+        fs::write("calls", "")?;
+        invoke(&mut ExecutionResult::default(), empty.clone(), None)?;
+        assert_eq!(fs::read_to_string("calls")?, "engine\nverify\n");
+        assert!(fs::read_to_string("context")?.contains("Build fixtures"));
+        fs::write("step.json", r#"{"stage":"verify"}"#)?;
         let pending = serde_json::json!({
             "pending":[{"id":7,"reference":"c".repeat(32),"answer":"Use one tenant"}],
             "nonce":"b".repeat(32)
@@ -271,7 +284,7 @@ esac"#,
             assert_eq!(serde_json::to_value(checked)?, verified);
             let calls = fs::read_to_string("calls")?;
             if let Some(text) = expected_prompt {
-                assert_eq!(calls, "implement\nverify\n");
+                assert_eq!(calls, "implement\nengine\nverify\n");
                 assert!(fs::read_to_string("prompt")?.contains(text));
             } else {
                 assert_eq!(calls, "verify\n");
