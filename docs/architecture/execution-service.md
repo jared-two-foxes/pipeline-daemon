@@ -6,6 +6,12 @@ The [implemented lifecycle](durable-execution.md) groups retries and answers und
 
 Start with a logical module inside the existing host. A network service, separate queue and new database are unnecessary to test this boundary.
 
+The worker bridge writes a `Delivery metrics` JSON summary to stderr for
+each engine run. Counts cover engine activity and exclude model token usage
+inside Pi subprocesses. The bridge reports a failed Pi process as blocked
+and interrupts delivery on a valid question marker so the daemon can handle
+the question. Publication still requires verified evidence.
+
 ## Workload interface
 
 Cargo dependencies for the implemented path point from the binary to both libraries. CI checks the transitive build and runtime dependencies for forbidden edges.

@@ -15,14 +15,16 @@ switch (operation) {
     const context = readFileSync(0, 'utf8');
     const result = await runDeliverySessions(cwd, ticket, {
       scope, policy, max: Infinity,
+      onMetrics: report => console.error('Delivery metrics', JSON.stringify(report)),
       startSession: async ({ prompt }) => {
         const child = spawnSync('pi', ['--no-session', '--model', model, '-p'], {
           cwd, input: prompt + '\n' + context, stdio: ['pipe', 'inherit', 'inherit'],
         });
         // Rust owns validated question transport, including nonzero Pi exits.
-        if (hasInputRequest(cwd)) return { cancelled: true };
+        if (hasInputRequest(cwd)) return { kind: 'interrupted' };
         if (child.error) throw child.error;
-        if (child.status !== 0) throw new Error('Pi exited with ' + (child.signal ?? child.status));
+        if (child.status !== 0) return { kind: 'blocked', reason: 'Pi exited with ' + (child.signal ?? child.status) };
+        return { kind: 'returned' };
       },
     });
     if (result.kind !== 'complete') {
