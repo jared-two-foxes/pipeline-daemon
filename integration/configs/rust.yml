@@ -1,0 +1,5 @@
+version: 1
+tools:
+  rust:
+    version: "1.100.1"
+    components: [rustfmt]

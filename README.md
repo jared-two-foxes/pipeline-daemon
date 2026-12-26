@@ -1,5 +1,7 @@
 # Pipeline worker
 
+[Run one isolated ticket locally or in Codex Cloud](integration/README.md)
+
 [Delivery architecture · Phase 1](docs/architecture/current/README.md) maps the current components, data flows, state, contracts and dependencies.
 
 [Component and data ownership](docs/architecture/ownership.md) records the proposed boundaries for a delivery.

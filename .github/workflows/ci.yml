@@ -102,6 +102,8 @@ jobs:
           fi
       - name: Build
         run: cargo build --locked --all-targets
+      - name: Exercise isolated ticket harness
+        run: python3 integration/test_harness.py
       - name: Test work source capture and resume
         run: python3 worker/work-source-smoke.py
       - name: Test
