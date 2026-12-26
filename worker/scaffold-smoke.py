@@ -66,6 +66,11 @@ with tempfile.TemporaryDirectory() as root:
          git(repo, "rev-parse", "HEAD"), "unused"], cwd=repo, input=b"", capture_output=True,
     )
     assert result.returncode != 0, result.stdout
+    reports = [json.loads(line.removeprefix(b"Delivery metrics ")) for line in result.stderr.splitlines()
+               if line.startswith(b"Delivery metrics ")]
+    assert len(reports) == 1 and reports[0]["schema"] == "delivery.metrics/v1", result.stderr
+    assert reports[0]["result"] == "handoff" and reports[0]["sessions"] == 0
+    assert reports[0]["processes"]["scaffold"] > 0
     assert b'"kind":"handoff"' in result.stderr and b'"kind":"prepare-design"' in result.stderr, result.stderr
 
 with tempfile.TemporaryDirectory() as root:
